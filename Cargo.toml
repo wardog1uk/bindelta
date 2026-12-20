@@ -1,0 +1,7 @@
+[package]
+name = "bindelta"
+version = "0.1.0"
+edition = "2024"
+description = "A console-based binary file diff viewer"
+
+[dependencies]
