@@ -54,18 +54,6 @@ pub enum HunkKind {
     Del,
 }
 
-impl HunkKind {
-    /// Short 3-letter uppercase badge label.
-    pub fn tag(self) -> &'static str {
-        match self {
-            HunkKind::Mod => "MOD",
-            HunkKind::Str => "STR",
-            HunkKind::Add => "ADD",
-            HunkKind::Del => "DEL",
-        }
-    }
-}
-
 /// A grouped region of differing bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hunk {
@@ -83,6 +71,20 @@ pub struct HunkCounts {
     pub string: usize,
     pub added: usize,
     pub deleted: usize,
+}
+
+/// Byte-level comparison snapshot at a single offset in a [`DiffReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffsetInspection {
+    pub offset: usize,
+    pub left: Option<u8>,
+    pub right: Option<u8>,
+    pub relation: ByteRelation,
+    pub xor: Option<u8>,
+    pub diff_bits: Option<u32>,
+    pub u16_le: Option<(u16, u16)>,
+    pub u32_le: Option<(u32, u32)>,
+    pub hunk_index: Option<usize>,
 }
 
 /// Full comparison report between two binary files.
@@ -165,11 +167,40 @@ impl DiffReport {
         (row_start..end).any(|i| self.relation_at(i) != ByteRelation::Equal)
     }
 
-    /// Find the hunk containing `offset`, if any.
-    pub fn hunk_at(&self, offset: usize) -> Option<&Hunk> {
+    /// Index of the hunk containing `offset`, if any.
+    pub fn hunk_index_at(&self, offset: usize) -> Option<usize> {
         self.hunks
             .iter()
-            .find(|h| offset >= h.start && offset < h.end)
+            .position(|h| offset >= h.start && offset < h.end)
+    }
+
+    /// Inspect byte values, XOR/bit delta, little-endian integer views, and containing hunk at `offset`.
+    pub fn inspect(&self, offset: usize) -> OffsetInspection {
+        let left = self.left.bytes.get(offset).copied();
+        let right = self.right.bytes.get(offset).copied();
+        let relation = self.relation_at(offset);
+        let xor = match (left, right) {
+            (Some(a), Some(b)) => Some(a ^ b),
+            _ => None,
+        };
+        let diff_bits = xor.map(u8::count_ones);
+        let u16_le =
+            read_u16_le(&self.left.bytes, offset).zip(read_u16_le(&self.right.bytes, offset));
+        let u32_le =
+            read_u32_le(&self.left.bytes, offset).zip(read_u32_le(&self.right.bytes, offset));
+        let hunk_index = self.hunk_index_at(offset);
+
+        OffsetInspection {
+            offset,
+            left,
+            right,
+            relation,
+            xor,
+            diff_bits,
+            u16_le,
+            u32_le,
+            hunk_index,
+        }
     }
 }
 
@@ -259,7 +290,7 @@ fn classify_hunk(
 }
 
 /// Shannon entropy in bits per byte (`0.0..=8.0`).
-pub fn shannon_entropy(data: &[u8]) -> f64 {
+fn shannon_entropy(data: &[u8]) -> f64 {
     if data.is_empty() {
         return 0.0;
     }
@@ -279,7 +310,7 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
 }
 
 /// Deterministic 32-bit FNV-1a digest.
-pub fn fnv1a_32(data: &[u8]) -> u32 {
+fn fnv1a_32(data: &[u8]) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     for &b in data {
         h ^= u32::from(b);
@@ -288,32 +319,20 @@ pub fn fnv1a_32(data: &[u8]) -> u32 {
     h
 }
 
-/// Read an unsigned little-endian 16-bit integer starting at `offset`.
-pub fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
+fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
     let end = offset.checked_add(2)?;
     let slice = buf.get(offset..end)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-/// Read an unsigned little-endian 32-bit integer starting at `offset`.
-pub fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     let slice = buf.get(offset..end)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Whether `b` is a printable ASCII character (`0x20..=0x7E`).
-pub fn is_printable_ascii(b: u8) -> bool {
+fn is_printable_ascii(b: u8) -> bool {
     (0x20..=0x7E).contains(&b)
-}
-
-/// Printable ASCII representation of `b`, or `'.'` otherwise.
-pub fn ascii_char(b: u8) -> char {
-    if is_printable_ascii(b) {
-        b as char
-    } else {
-        '.'
-    }
 }
 
 #[cfg(test)]
@@ -418,13 +437,90 @@ mod tests {
     }
 
     #[test]
-    fn entropy_and_hash_behave_as_expected() {
-        assert!((shannon_entropy(&[]) - 0.0).abs() < f64::EPSILON);
-        assert!((shannon_entropy(&[0x42; 64]) - 0.0).abs() < f64::EPSILON);
-        let uniform: Vec<u8> = (0..=255).collect();
-        assert!((shannon_entropy(&uniform) - 8.0).abs() < 1e-9);
+    fn file_metadata_computes_entropy_and_hash() {
+        let empty = FileData::from_bytes("empty", Vec::new());
+        assert!((empty.entropy - 0.0).abs() < f64::EPSILON);
 
-        assert_eq!(fnv1a_32(b"bindelta"), fnv1a_32(b"bindelta"));
-        assert_ne!(fnv1a_32(b"bindelta"), fnv1a_32(b"bindeltb"));
+        let constant = FileData::from_bytes("const", vec![0x42; 64]);
+        assert!((constant.entropy - 0.0).abs() < f64::EPSILON);
+
+        let uniform = FileData::from_bytes("uniform", (0..=255).collect());
+        assert!((uniform.entropy - 8.0).abs() < 1e-9);
+
+        let a = FileData::from_bytes("a", b"bindelta".to_vec());
+        let a2 = FileData::from_bytes("a2", b"bindelta".to_vec());
+        let b = FileData::from_bytes("b", b"bindeltb".to_vec());
+        assert_eq!(a.hash, a2.hash);
+        assert_ne!(a.hash, b.hash);
+    }
+
+    #[test]
+    fn inspect_reports_bytes_xor_integers_hunks_and_eof_edges() {
+        let left = vec![0x01, 0x02, 0x03, 0x04, 0x10, 0x20];
+        let right = vec![0x01, 0x02, 0xFF, 0x04, 0x10, 0x20, 0xAA];
+        let report = DiffReport::compute(
+            FileData::from_bytes("l.bin", left),
+            FileData::from_bytes("r.bin", right),
+        );
+
+        // Equal byte with full u16_le and u32_le views
+        let eq = report.inspect(0);
+        assert_eq!(eq.left, Some(0x01));
+        assert_eq!(eq.right, Some(0x01));
+        assert_eq!(eq.relation, ByteRelation::Equal);
+        assert_eq!(eq.xor, Some(0x00));
+        assert_eq!(eq.diff_bits, Some(0));
+        assert_eq!(eq.u16_le, Some((0x0201, 0x0201)));
+        assert_eq!(eq.u32_le, Some((0x0403_0201, 0x04FF_0201)));
+        assert_eq!(eq.hunk_index, None);
+
+        // Modified byte inside hunk #0 (0x03 ^ 0xFF = 0xFC -> 6 differing bits)
+        let modified = report.inspect(2);
+        assert_eq!(modified.relation, ByteRelation::Modified);
+        assert_eq!(modified.xor, Some(0xFC));
+        assert_eq!(modified.diff_bits, Some(6));
+        assert_eq!(modified.u16_le, Some((0x0403, 0x04FF)));
+        assert_eq!(modified.u32_le, Some((0x2010_0403, 0x2010_04FF)));
+        assert_eq!(modified.hunk_index, Some(0));
+
+        // Near EOF of shorter file: u16_le valid, u32_le None
+        let near_eof = report.inspect(4);
+        assert_eq!(near_eof.u16_le, Some((0x2010, 0x2010)));
+        assert_eq!(near_eof.u32_le, None);
+
+        // Added byte past left EOF
+        let added = report.inspect(6);
+        assert_eq!(added.left, None);
+        assert_eq!(added.right, Some(0xAA));
+        assert_eq!(added.relation, ByteRelation::Added);
+        assert_eq!(added.xor, None);
+        assert_eq!(added.diff_bits, None);
+        assert_eq!(added.u16_le, None);
+        assert_eq!(added.u32_le, None);
+        assert_eq!(added.hunk_index, Some(0));
+
+        // Deleted byte past right EOF
+        let del_report = DiffReport::compute(
+            FileData::from_bytes("l.bin", vec![0x11, 0x22]),
+            FileData::from_bytes("r.bin", vec![0x11]),
+        );
+        let deleted = del_report.inspect(1);
+        assert_eq!(deleted.left, Some(0x22));
+        assert_eq!(deleted.right, None);
+        assert_eq!(deleted.relation, ByteRelation::Deleted);
+        assert_eq!(deleted.xor, None);
+        assert_eq!(deleted.hunk_index, Some(0));
+
+        // Empty files inspect safely without underflow
+        let empty_report = DiffReport::compute(
+            FileData::from_bytes("a.bin", Vec::new()),
+            FileData::from_bytes("b.bin", Vec::new()),
+        );
+        let empty = empty_report.inspect(0);
+        assert_eq!(empty.left, None);
+        assert_eq!(empty.right, None);
+        assert_eq!(empty.relation, ByteRelation::Equal);
+        assert_eq!(empty.xor, None);
+        assert_eq!(empty.hunk_index, None);
     }
 }

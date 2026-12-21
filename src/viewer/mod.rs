@@ -128,10 +128,7 @@ impl Viewer {
     }
 
     fn active_hunk_index(&self) -> Option<usize> {
-        self.diff
-            .hunks
-            .iter()
-            .position(|h| self.cursor >= h.start && self.cursor < h.end)
+        self.diff.hunk_index_at(self.cursor)
     }
 
     fn clamp_scroll(&mut self) {

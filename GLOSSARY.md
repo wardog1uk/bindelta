@@ -4,6 +4,18 @@ A console-based binary file diff viewer that compares two files side by side in 
 
 ## Language
 
+**Diff Report**:
+The computed byte-level comparison of two binary files, holding file metadata, summary statistics, and grouped **Hunk**s.
+_Avoid_: diff result, comparison model
+
+**Hunk**:
+A contiguous span of differing bytes in a **Diff Report**, classified as a modification, string change, addition, or deletion.
+_Avoid_: diff block, change range
+
+**Offset Inspection**:
+The byte-level comparison snapshot at a single offset in a **Diff Report**, including paired bytes, XOR/bit delta, little-endian integer views, and containing **Hunk**.
+_Avoid_: inspector model, cursor info
+
 **Terminal**:
 The host console that supplies viewport dimensions, receives rendered output, and delivers user input and resize events.
 _Avoid_: TTY backend, console driver, IO layer
@@ -13,5 +25,5 @@ An interactive viewing run that connects a **Terminal** to a **Viewer**, mapping
 _Avoid_: event loop, interactive runner
 
 **Viewer**:
-The diff presentation state for a pair of binary files, holding cursor position, viewport dimensions, and rendered output.
+The presentation state for a **Diff Report**, holding cursor position, viewport dimensions, and rendered output.
 _Avoid_: app state, UI renderer, dashboard

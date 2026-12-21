@@ -1,6 +1,4 @@
-use crate::diff::{
-    ByteRelation, HunkKind, ascii_char, is_printable_ascii, read_u16_le, read_u32_le,
-};
+use crate::diff::{ByteRelation, HunkKind};
 
 use super::Viewer;
 use super::ansi::{
@@ -207,6 +205,27 @@ fn hstack(
     out
 }
 
+fn is_printable_ascii(b: u8) -> bool {
+    (0x20..=0x7E).contains(&b)
+}
+
+fn ascii_char(b: u8) -> char {
+    if is_printable_ascii(b) {
+        b as char
+    } else {
+        '.'
+    }
+}
+
+fn hunk_tag(kind: HunkKind) -> &'static str {
+    match kind {
+        HunkKind::Mod => "MOD",
+        HunkKind::Str => "STR",
+        HunkKind::Add => "ADD",
+        HunkKind::Del => "DEL",
+    }
+}
+
 fn hunk_color(kind: HunkKind) -> &'static str {
     match kind {
         HunkKind::Mod => FG_MOD,
@@ -394,7 +413,7 @@ fn render_summary_card(viewer: &Viewer, layout: &Layout) -> Vec<String> {
             "{}#{} {}{RESET} {FG_MUTED}·{RESET} {FG_MOD}{delta_str}{RESET}",
             hunk_color(h.kind),
             h.id,
-            h.kind.tag()
+            hunk_tag(h.kind)
         )
     } else {
         format!("{FG_MOD}{delta_str}{RESET}")
@@ -596,66 +615,49 @@ fn render_dual_panes(viewer: &Viewer, layout: &Layout) -> Vec<String> {
 
 fn render_inspector_card(viewer: &Viewer, layout: &Layout) -> Vec<String> {
     let diff = viewer.diff();
-    let off = viewer.cursor();
     let max_len = diff.max_len();
-    let (lb, rb) = if max_len == 0 {
-        (None, None)
-    } else {
-        (
-            diff.left.bytes.get(off).copied(),
-            diff.right.bytes.get(off).copied(),
-        )
-    };
-    let l_txt = lb.map_or("--".to_string(), |b| {
+    let insp = diff.inspect(viewer.cursor());
+
+    let l_txt = insp.left.map_or("--".to_string(), |b| {
         if layout.width >= 134 {
             format!("0x{b:02X} ({b:08b} '{}')", ascii_char(b))
         } else {
             format!("0x{b:02X} '{}'", ascii_char(b))
         }
     });
-    let r_txt = rb.map_or("--".to_string(), |b| {
+    let r_txt = insp.right.map_or("--".to_string(), |b| {
         if layout.width >= 134 {
             format!("0x{b:02X} ({b:08b} '{}')", ascii_char(b))
         } else {
             format!("0x{b:02X} '{}'", ascii_char(b))
         }
     });
-    let xor_txt = match (lb, rb) {
-        (Some(a), Some(b)) => {
-            let x = a ^ b;
-            format!(
-                "XOR 0x{x:02X} ({} bit{})",
-                x.count_ones(),
-                if x.count_ones() == 1 { "" } else { "s" }
-            )
-        }
-        (None, Some(_)) => "EOF+ADD".to_string(),
-        (Some(_), None) => "EOF-DEL".to_string(),
-        (None, None) => "-".to_string(),
+    let xor_txt = match (insp.xor, insp.diff_bits, insp.relation) {
+        (Some(x), Some(bits), _) => format!(
+            "XOR 0x{x:02X} ({bits} bit{})",
+            if bits == 1 { "" } else { "s" }
+        ),
+        (_, _, ByteRelation::Added) => "EOF+ADD".to_string(),
+        (_, _, ByteRelation::Deleted) => "EOF-DEL".to_string(),
+        _ => "-".to_string(),
     };
-    let u16_info = match (
-        read_u16_le(&diff.left.bytes, off),
-        read_u16_le(&diff.right.bytes, off),
-    ) {
-        (Some(a), Some(b)) => format!("u16le:{a}→{b}"),
-        _ => "u16le:-".to_string(),
+    let u16_info = match insp.u16_le {
+        Some((a, b)) => format!("u16le:{a}→{b}"),
+        None => "u16le:-".to_string(),
     };
-    let u32_info = match (
-        read_u32_le(&diff.left.bytes, off),
-        read_u32_le(&diff.right.bytes, off),
-    ) {
-        (Some(a), Some(b)) => format!("u32le:{a}→{b}"),
-        _ => "u32le:-".to_string(),
+    let u32_info = match insp.u32_le {
+        Some((a, b)) => format!("u32le:{a}→{b}"),
+        None => "u32le:-".to_string(),
     };
     let hunk_info = if diff.hunks.is_empty() {
         "Identical files".to_string()
     } else {
-        viewer
-            .active_hunk_index()
+        insp.hunk_index
             .map(|i| format!("Hunk #{}/{}", i + 1, diff.hunks.len()))
             .unwrap_or_else(|| "Equal region".to_string())
     };
 
+    let off = insp.offset;
     let off_hex = format_offset(off, layout.offset_digits);
     let insp_line = if max_len == 0 {
         format!(" {FG_DIM}Both files are empty (0 bytes){RESET}")
