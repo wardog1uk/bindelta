@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use bindelta::{Command, USAGE, parse_args};
+use bindelta::{Command, USAGE, parse_args, run_diff};
 
 fn main() -> ExitCode {
     match parse_args(std::env::args_os()) {
@@ -12,14 +12,13 @@ fn main() -> ExitCode {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Command::Diff { left, right }) => {
-            println!(
-                "bindelta: comparing '{}' and '{}' (not yet implemented)",
-                left.display(),
-                right.display()
-            );
-            ExitCode::SUCCESS
-        }
+        Ok(Command::Diff { left, right }) => match run_diff(&left, &right) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Err(err) => {
             eprintln!("error: {err}\n\n{USAGE}");
             ExitCode::FAILURE

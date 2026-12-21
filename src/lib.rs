@@ -1,111 +1,33 @@
-use std::ffi::OsString;
-use std::path::PathBuf;
+pub mod app;
+pub mod cli;
+pub mod diff;
+pub mod term;
+pub mod ui;
 
-/// Usage text displayed for `--help` and CLI usage errors.
-pub const USAGE: &str = "\
-Usage: bindelta <LEFT> <RIGHT>
+use std::io::{self, IsTerminal};
+use std::path::Path;
 
-A console-based binary file diff viewer.
+pub use cli::{Command, USAGE, parse_args};
 
-Options:
-  -h, --help     Print help
-  -V, --version  Print version";
+use crate::app::AppState;
+use crate::diff::{DiffReport, FileData};
 
-/// Parsed command-line action for `bindelta`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    /// Compare two binary files.
-    Diff { left: PathBuf, right: PathBuf },
-    /// Print usage information.
-    Help,
-    /// Print package version.
-    Version,
-}
+/// Load both binary files and launch the interactive viewer (or print a static frame if non-TTY).
+pub fn run_diff(left: &Path, right: &Path) -> Result<(), String> {
+    let left_data = FileData::from_path(left)
+        .map_err(|e| format!("failed to read '{}': {e}", left.display()))?;
+    let right_data = FileData::from_path(right)
+        .map_err(|e| format!("failed to read '{}': {e}", right.display()))?;
 
-/// Parse command-line arguments (including `argv[0]`) into a [`Command`].
-pub fn parse_args<I, S>(args: I) -> Result<Command, String>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<OsString>,
-{
-    let mut positional: Vec<PathBuf> = Vec::with_capacity(2);
+    let report = DiffReport::compute(left_data, right_data);
+    let mut state = AppState::new(report);
 
-    for raw in args.into_iter().skip(1) {
-        let arg: OsString = raw.into();
-        if let Some(s) = arg.to_str() {
-            match s {
-                "-h" | "--help" => return Ok(Command::Help),
-                "-V" | "--version" => return Ok(Command::Version),
-                _ if s.starts_with('-') => {
-                    return Err(format!("unknown option: {s}"));
-                }
-                _ => {}
-            }
-        }
-        positional.push(PathBuf::from(arg));
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        term::run_interactive(&mut state).map_err(|e| format!("terminal error: {e}"))?;
+    } else {
+        let (width, height) = term::query_terminal_size();
+        println!("{}", ui::render_frame(&mut state, width, height));
     }
 
-    let mut iter = positional.into_iter();
-    match (iter.next(), iter.next(), iter.next()) {
-        (Some(left), Some(right), None) => Ok(Command::Diff { left, right }),
-        (None, _, _) | (Some(_), None, _) => {
-            Err("expected two file paths: <LEFT> and <RIGHT>".to_string())
-        }
-        (Some(_), Some(_), Some(extra)) => {
-            Err(format!("unexpected extra argument: {}", extra.display()))
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(args: &[&str]) -> Result<Command, String> {
-        parse_args(args.iter().copied())
-    }
-
-    #[test]
-    fn parses_help_flags() {
-        assert_eq!(parse(&["bindelta", "-h"]), Ok(Command::Help));
-        assert_eq!(parse(&["bindelta", "--help"]), Ok(Command::Help));
-    }
-
-    #[test]
-    fn parses_version_flags() {
-        assert_eq!(parse(&["bindelta", "-V"]), Ok(Command::Version));
-        assert_eq!(parse(&["bindelta", "--version"]), Ok(Command::Version));
-    }
-
-    #[test]
-    fn parses_two_file_paths() {
-        assert_eq!(
-            parse(&["bindelta", "a.bin", "b.bin"]),
-            Ok(Command::Diff {
-                left: PathBuf::from("a.bin"),
-                right: PathBuf::from("b.bin"),
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_missing_arguments() {
-        assert!(parse(&["bindelta"]).is_err());
-        assert!(parse(&["bindelta", "only_one.bin"]).is_err());
-    }
-
-    #[test]
-    fn rejects_extra_arguments() {
-        let err = parse(&["bindelta", "a.bin", "b.bin", "c.bin"]).unwrap_err();
-        assert!(err.contains("c.bin"));
-    }
-
-    #[test]
-    fn rejects_unknown_flags() {
-        let err = parse(&["bindelta", "--unknown"]).unwrap_err();
-        assert!(err.contains("--unknown"));
-
-        let short_err = parse(&["bindelta", "-x"]).unwrap_err();
-        assert!(short_err.contains("-x"));
-    }
+    Ok(())
 }
