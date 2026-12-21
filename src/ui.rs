@@ -489,65 +489,49 @@ fn render_side_by_side(state: &mut AppState, width: usize, view_height: usize) -
 
     let active_hunk = state.active_hunk_index().map(|i| &state.diff.hunks[i]);
 
-    // 1. Top 2-card KPI strip (SIMILARITY + HUNKS)
+    // 1. Top merged summary card (SIMILARITY & HUNKS)
     if kpi_h > 0 {
-        let w0 = width.saturating_sub(1) / 2;
-        let w1 = width.saturating_sub(1 + w0);
-        let bar_w = w0.saturating_sub(21).clamp(6, 28);
-        let card_sim = render_box(
-            &format!("{FG_SKY}{BOLD}SIMILARITY{RESET}"),
+        let delta_str = format_size_delta(state.diff.size_delta);
+        let title_right = if state.diff.hunks.is_empty() {
+            format!("{FG_GREEN}Identical{RESET} {FG_MUTED}·{RESET} {FG_MOD}{delta_str}{RESET}")
+        } else if let Some(h) = active_hunk {
+            format!(
+                "{}#{} {}{RESET} {FG_MUTED}·{RESET} {FG_MOD}{delta_str}{RESET}",
+                hunk_color(h.kind),
+                h.id,
+                h.kind.tag()
+            )
+        } else {
+            format!("{FG_MOD}{delta_str}{RESET}")
+        };
+
+        let bar_w = width.saturating_sub(62).clamp(6, 28);
+        let sep = if width >= 96 { "  " } else { " " };
+        let summary_line = format!(
+            " {FG_SKY}{BOLD}{:.1}%{RESET} {} {FG_MOD}{}B Δ{RESET}{sep}{FG_BORDER}│{RESET}{sep}{FG_MOD}MOD:{}{RESET}{sep}{FG_SKY}STR:{}{RESET}{sep}{FG_GREEN}ADD:{}{RESET}{sep}{FG_LEFT}DEL:{}{RESET}",
+            state.diff.identical_pct,
+            render_progress_bar(state.diff.identical_pct, bar_w),
+            state.diff.total_changed_bytes,
+            state.diff.counts.modified,
+            state.diff.counts.string,
+            state.diff.counts.added,
+            state.diff.counts.deleted
+        );
+
+        lines.extend(render_box(
             &format!(
-                "{FG_MOD}{}{RESET}",
-                format_size_delta(state.diff.size_delta)
+                "{FG_SKY}{BOLD}SIMILARITY{RESET} {FG_MUTED}&{RESET} {FG_VIOLET}{BOLD}HUNKS ({}){RESET}",
+                state.diff.hunks.len()
             ),
+            &title_right,
             "",
             "",
             FG_BORDER_ACCENT,
             BG_SURFACE,
-            &[format!(
-                " {FG_SKY}{BOLD}{:.1}%{RESET} {} {FG_MOD}{}B Δ{RESET}",
-                state.diff.identical_pct,
-                render_progress_bar(state.diff.identical_pct, bar_w),
-                state.diff.total_changed_bytes
-            )],
-            w0,
+            &[summary_line],
+            width,
             kpi_h,
             None,
-        );
-
-        let hunk_badge = if state.diff.hunks.is_empty() {
-            format!("{FG_GREEN}Identical{RESET}")
-        } else {
-            active_hunk
-                .map(|h| format!("{}#{} {}{RESET}", hunk_color(h.kind), h.id, h.kind.tag()))
-                .unwrap_or_default()
-        };
-        let sep = if w1 >= 44 { "  " } else { " " };
-        let card_hunks = render_box(
-            &format!("{FG_VIOLET}{BOLD}HUNKS ({}){RESET}", state.diff.hunks.len()),
-            &hunk_badge,
-            "",
-            "",
-            FG_BORDER,
-            BG_SURFACE,
-            &[format!(
-                " {FG_MOD}MOD:{}{RESET}{sep}{FG_SKY}STR:{}{RESET}{sep}{FG_GREEN}ADD:{}{RESET}{sep}{FG_LEFT}DEL:{}{RESET}",
-                state.diff.counts.modified,
-                state.diff.counts.string,
-                state.diff.counts.added,
-                state.diff.counts.deleted
-            )],
-            w1,
-            kpi_h,
-            None,
-        );
-
-        lines.extend(hstack(
-            &[card_sim, card_hunks],
-            &[w0, w1],
-            kpi_h,
-            1,
-            BG_CANVAS,
         ));
     }
 
