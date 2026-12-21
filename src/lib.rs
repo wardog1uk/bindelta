@@ -23,7 +23,7 @@ pub fn run_diff(left: &Path, right: &Path) -> Result<(), String> {
     let mut state = AppState::new(report);
 
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        term::run_interactive(&mut state).map_err(|e| format!("terminal error: {e}"))?;
+        term::run_session(&mut state).map_err(|e| format!("terminal error: {e}"))?;
     } else {
         let (width, height) = term::query_terminal_size();
         println!("{}", ui::render_frame(&mut state, width, height));
