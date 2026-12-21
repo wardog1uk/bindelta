@@ -1,9 +1,10 @@
 use std::env;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 
 use crate::app::{Action, AppState};
-use crate::ui::render_frame;
+use crate::ui::render_lines;
 
 /// RAII guard that switches the terminal into raw alternate-screen mode and restores it on drop.
 pub struct TerminalGuard {
@@ -50,7 +51,7 @@ impl Drop for TerminalGuard {
                 .status();
         }
         let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b[?25h\x1b[?1049l\x1b[0m");
+        let _ = out.write_all(b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m");
         let _ = out.flush();
     }
 }
@@ -107,19 +108,67 @@ pub fn decode_input(buf: &[u8]) -> Option<Action> {
     }
 }
 
+/// Double-buffered terminal frame differ that emits ANSI updates only for changed rows.
+#[derive(Debug, Default)]
+pub struct ScreenBuffer {
+    width: usize,
+    height: usize,
+    lines: Vec<String>,
+}
+
+impl ScreenBuffer {
+    /// Compute the minimal ANSI escape sequence needed to update the screen to `next_lines`.
+    ///
+    /// Returns an empty string when nothing changed. Performs a full clear and redraw only on the
+    /// initial frame or when `width`/`height` changes.
+    pub fn diff_frame(&mut self, width: usize, height: usize, next_lines: Vec<String>) -> String {
+        if self.lines.is_empty()
+            || self.width != width
+            || self.height != height
+            || self.lines.len() != next_lines.len()
+        {
+            let mut out = String::from("\x1b[?2026h\x1b[H\x1b[2J");
+            for (idx, line) in next_lines.iter().enumerate() {
+                let _ = write!(out, "\x1b[{};1H{line}", idx + 1);
+            }
+            out.push_str("\x1b[?2026l");
+            self.width = width;
+            self.height = height;
+            self.lines = next_lines;
+            return out;
+        }
+
+        let mut body = String::new();
+        for (idx, (prev, next)) in self.lines.iter().zip(&next_lines).enumerate() {
+            if prev != next {
+                let _ = write!(body, "\x1b[{};1H{next}", idx + 1);
+            }
+        }
+        if body.is_empty() {
+            return String::new();
+        }
+
+        self.lines = next_lines;
+        format!("\x1b[?2026h{body}\x1b[?2026l")
+    }
+}
+
 /// Run the interactive terminal event loop until the user quits or input closes.
 pub fn run_interactive(state: &mut AppState) -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut screen = ScreenBuffer::default();
     let mut buf = [0u8; 16];
 
     loop {
         let (width, height) = query_terminal_size();
-        let frame = render_frame(state, width, height);
-        let output = format!("\x1b[H\x1b[2J{}", frame.replace('\n', "\r\n"));
-        stdout.write_all(output.as_bytes())?;
-        stdout.flush()?;
+        let next_lines = render_lines(state, width, height);
+        let patch = screen.diff_frame(width, height, next_lines);
+        if !patch.is_empty() {
+            stdout.write_all(patch.as_bytes())?;
+            stdout.flush()?;
+        }
 
         let n = stdin.read(&mut buf)?;
         if n == 0 {
@@ -173,5 +222,76 @@ mod tests {
 
         assert_eq!(decode_input(b""), None);
         assert_eq!(decode_input(b"?"), None);
+    }
+
+    #[test]
+    fn screen_buffer_initial_draw_clears_and_positions_all_rows() {
+        let mut screen = ScreenBuffer::default();
+        let out = screen.diff_frame(10, 3, vec!["row1".into(), "row2".into(), "row3".into()]);
+        assert!(out.starts_with("\x1b[?2026h\x1b[H\x1b[2J"));
+        assert!(out.contains("\x1b[1;1Hrow1"));
+        assert!(out.contains("\x1b[2;1Hrow2"));
+        assert!(out.contains("\x1b[3;1Hrow3"));
+        assert!(out.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn screen_buffer_unchanged_frame_emits_nothing() {
+        let mut screen = ScreenBuffer::default();
+        let lines = vec!["a".into(), "b".into(), "c".into()];
+        let _ = screen.diff_frame(10, 3, lines.clone());
+        assert_eq!(screen.diff_frame(10, 3, lines), "");
+    }
+
+    #[test]
+    fn screen_buffer_updates_only_changed_rows_without_clearing() {
+        let mut screen = ScreenBuffer::default();
+        let _ = screen.diff_frame(10, 3, vec!["a".into(), "b".into(), "c".into()]);
+        let patch = screen.diff_frame(10, 3, vec!["a".into(), "B2".into(), "c".into()]);
+        assert!(!patch.contains("\x1b[2J"));
+        assert!(patch.starts_with("\x1b[?2026h"));
+        assert!(patch.contains("\x1b[2;1HB2"));
+        assert!(!patch.contains("\x1b[1;1H"));
+        assert!(!patch.contains("\x1b[3;1H"));
+        assert!(patch.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn screen_buffer_resize_clears_and_redraws_all_rows() {
+        let mut screen = ScreenBuffer::default();
+        let _ = screen.diff_frame(10, 2, vec!["a".into(), "b".into()]);
+        let resized = screen.diff_frame(12, 2, vec!["a".into(), "b".into()]);
+        assert!(resized.contains("\x1b[2J"));
+        assert!(resized.contains("\x1b[1;1Ha"));
+        assert!(resized.contains("\x1b[2;1Hb"));
+    }
+
+    #[test]
+    fn cursor_step_updates_only_affected_rows_in_real_dashboard() {
+        use crate::diff::{DiffReport, FileData};
+
+        let left = vec![0x41; 256];
+        let mut right = left.clone();
+        right[4] = 0x42;
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut state = AppState::new(report);
+        let mut screen = ScreenBuffer::default();
+
+        let (w, h) = (120, 32);
+        let _ = screen.diff_frame(w, h, render_lines(&mut state, w, h));
+
+        assert!(state.apply(Action::MoveBytes(1), w, h));
+        let patch = screen.diff_frame(w, h, render_lines(&mut state, w, h));
+
+        assert!(!patch.is_empty());
+        assert!(!patch.contains("\x1b[2J"));
+        let row_updates = patch.matches(";1H").count();
+        assert!(
+            row_updates < h / 2,
+            "expected partial redraw, got {row_updates} of {h} rows"
+        );
     }
 }

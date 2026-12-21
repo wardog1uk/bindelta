@@ -29,10 +29,10 @@ const FG_MOD: &str = "\x1b[38;2;224;175;104m"; // #E0AF68
 const FG_SKY: &str = "\x1b[38;2;125;207;255m"; // #7DCFFF
 const FG_VIOLET: &str = "\x1b[38;2;187;154;247m"; // #BB9AF7
 
-/// Render the complete terminal frame for `width` x `height`.
-pub fn render_frame(state: &mut AppState, width: usize, height: usize) -> String {
+/// Render the terminal frame as individual padded lines for `width` x `height`.
+pub fn render_lines(state: &mut AppState, width: usize, height: usize) -> Vec<String> {
     if width == 0 || height == 0 {
-        return String::new();
+        return Vec::new();
     }
     let view_height = height.saturating_sub(1).max(1);
     let mut lines = render_side_by_side(state, width, view_height);
@@ -43,7 +43,12 @@ pub fn render_frame(state: &mut AppState, width: usize, height: usize) -> String
     if height > 1 {
         lines.push(fit_line_bg(&render_status_bar(width), width, BG_STATUS_BAR));
     }
-    lines.join("\n")
+    lines
+}
+
+/// Render the complete terminal frame for `width` x `height`.
+pub fn render_frame(state: &mut AppState, width: usize, height: usize) -> String {
+    render_lines(state, width, height).join("\n")
 }
 
 /// Count visible 1-column characters while ignoring ANSI CSI escape sequences.
