@@ -1,14 +1,148 @@
 use std::env;
+use std::ffi::{c_int, c_short, c_ulong, c_ushort};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::{Action, AppState};
 use crate::ui::render_lines;
 
+#[cfg(target_os = "linux")]
+mod sys {
+    use super::*;
+
+    pub const STDIN_FILENO: c_int = 0;
+    pub const STDOUT_FILENO: c_int = 1;
+    pub const SIGWINCH: c_int = 28;
+    pub const TIOCGWINSZ: c_ulong = 0x5413;
+    pub const POLLIN: c_short = 0x0001;
+    pub const POLLERR: c_short = 0x0008;
+    pub const POLLHUP: c_short = 0x0010;
+    pub const SIG_ERR: usize = usize::MAX;
+
+    #[repr(C)]
+    pub struct Winsize {
+        pub ws_row: c_ushort,
+        pub ws_col: c_ushort,
+        pub ws_xpixel: c_ushort,
+        pub ws_ypixel: c_ushort,
+    }
+
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: c_int,
+        pub events: c_short,
+        pub revents: c_short,
+    }
+
+    unsafe extern "C" {
+        pub fn signal(signum: c_int, handler: usize) -> usize;
+        pub fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    static RESIZED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_sigwinch(_sig: c_int) {
+        RESIZED.store(true, Ordering::Release);
+    }
+
+    pub struct SigwinchGuard {
+        prev_handler: usize,
+    }
+
+    impl SigwinchGuard {
+        pub fn install() -> Self {
+            RESIZED.store(false, Ordering::Release);
+            let handler = handle_sigwinch as *const () as usize;
+            // SAFETY: `handle_sigwinch` is async-signal-safe (only performs an atomic store).
+            let prev = unsafe { signal(SIGWINCH, handler) };
+            Self { prev_handler: prev }
+        }
+    }
+
+    impl Drop for SigwinchGuard {
+        fn drop(&mut self) {
+            if self.prev_handler != SIG_ERR {
+                // SAFETY: restores the exact handler returned by `signal`.
+                unsafe {
+                    let _ = signal(SIGWINCH, self.prev_handler);
+                }
+            }
+        }
+    }
+
+    pub fn take_resized() -> bool {
+        RESIZED.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn query_winsize() -> Option<(usize, usize)> {
+        for fd in [STDOUT_FILENO, STDIN_FILENO] {
+            let mut ws = Winsize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: `TIOCGWINSZ` writes a `Winsize` struct into `&mut ws`.
+            let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws) };
+            if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                return Some((usize::from(ws.ws_col), usize::from(ws.ws_row)));
+            }
+        }
+        None
+    }
+
+    pub fn wait_for_event(timeout_ms: c_int) -> io::Result<super::WaitEvent> {
+        if take_resized() {
+            return Ok(super::WaitEvent::Resized);
+        }
+
+        let mut pfd = PollFd {
+            fd: STDIN_FILENO,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `PollFd` entry.
+        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                let _ = take_resized();
+                return Ok(super::WaitEvent::Resized);
+            }
+            return Err(err);
+        }
+        if take_resized() {
+            return Ok(super::WaitEvent::Resized);
+        }
+        if rc == 0 {
+            return Ok(super::WaitEvent::Timeout);
+        }
+        if (pfd.revents & POLLIN) != 0 {
+            return Ok(super::WaitEvent::Input);
+        }
+        if (pfd.revents & (POLLHUP | POLLERR)) != 0 {
+            return Ok(super::WaitEvent::Eof);
+        }
+        Ok(super::WaitEvent::Timeout)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitEvent {
+    Input,
+    Resized,
+    Timeout,
+    Eof,
+}
+
 /// RAII guard that switches the terminal into raw alternate-screen mode and restores it on drop.
 pub struct TerminalGuard {
     saved_stty: Option<String>,
+    #[cfg(target_os = "linux")]
+    _sigwinch: sys::SigwinchGuard,
 }
 
 impl TerminalGuard {
@@ -30,10 +164,17 @@ impl TerminalGuard {
             return Err(io::Error::other("stty raw mode setup failed"));
         }
 
+        #[cfg(target_os = "linux")]
+        let sigwinch = sys::SigwinchGuard::install();
+
         let mut out = io::stdout();
         out.write_all(b"\x1b[?1049h\x1b[?25l")?;
         out.flush()?;
-        Ok(Self { saved_stty: saved })
+        Ok(Self {
+            saved_stty: saved,
+            #[cfg(target_os = "linux")]
+            _sigwinch: sigwinch,
+        })
     }
 }
 
@@ -56,8 +197,14 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Query terminal `(columns, rows)` via `stty size`, `COLUMNS`/`LINES`, or `(120, 32)` fallback.
+/// Query terminal `(columns, rows)` via `ioctl(TIOCGWINSZ)`, `stty size`, `COLUMNS`/`LINES`,
+/// or `(120, 32)` fallback.
 pub fn query_terminal_size() -> (usize, usize) {
+    #[cfg(target_os = "linux")]
+    if let Some(size) = sys::query_winsize() {
+        return size;
+    }
+
     if let Ok(out) = Command::new("stty")
         .arg("size")
         .stdin(Stdio::inherit())
@@ -153,6 +300,17 @@ impl ScreenBuffer {
     }
 }
 
+fn wait_for_input_or_resize() -> io::Result<WaitEvent> {
+    #[cfg(target_os = "linux")]
+    {
+        sys::wait_for_event(100)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(WaitEvent::Input)
+    }
+}
+
 /// Run the interactive terminal event loop until the user quits or input closes.
 pub fn run_interactive(state: &mut AppState) -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
@@ -161,24 +319,49 @@ pub fn run_interactive(state: &mut AppState) -> io::Result<()> {
     let mut screen = ScreenBuffer::default();
     let mut buf = [0u8; 16];
 
+    let mut size = query_terminal_size();
+    let mut dirty = true;
+
     loop {
-        let (width, height) = query_terminal_size();
-        let next_lines = render_lines(state, width, height);
-        let patch = screen.diff_frame(width, height, next_lines);
-        if !patch.is_empty() {
-            stdout.write_all(patch.as_bytes())?;
-            stdout.flush()?;
+        if dirty {
+            let (width, height) = size;
+            let next_lines = render_lines(state, width, height);
+            let patch = screen.diff_frame(width, height, next_lines);
+            if !patch.is_empty() {
+                stdout.write_all(patch.as_bytes())?;
+                stdout.flush()?;
+            }
+            dirty = false;
         }
 
-        let n = stdin.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-
-        if let Some(action) = decode_input(&buf[..n])
-            && !state.apply(action, width, height)
-        {
-            break;
+        match wait_for_input_or_resize()? {
+            WaitEvent::Resized => {
+                let next_size = query_terminal_size();
+                if next_size != size {
+                    size = next_size;
+                    dirty = true;
+                }
+            }
+            WaitEvent::Timeout => {
+                let next_size = query_terminal_size();
+                if next_size != size {
+                    size = next_size;
+                    dirty = true;
+                }
+            }
+            WaitEvent::Eof => break,
+            WaitEvent::Input => {
+                let n = stdin.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(action) = decode_input(&buf[..n]) {
+                    if !state.apply(action, size.0, size.1) {
+                        break;
+                    }
+                    dirty = true;
+                }
+            }
         }
     }
 
@@ -293,5 +476,20 @@ mod tests {
             row_updates < h / 2,
             "expected partial redraw, got {row_updates} of {h} rows"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sigwinch_sets_resized_flag_and_restores_handler() {
+        unsafe extern "C" {
+            fn raise(sig: c_int) -> c_int;
+        }
+
+        let _guard = sys::SigwinchGuard::install();
+        assert!(!sys::take_resized());
+        // SAFETY: SIGWINCH is caught by our async-signal-safe handler while `_guard` is alive.
+        assert_eq!(unsafe { raise(sys::SIGWINCH) }, 0);
+        assert!(sys::take_resized());
+        assert!(!sys::take_resized());
     }
 }
