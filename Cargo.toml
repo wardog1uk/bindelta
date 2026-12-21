@@ -5,3 +5,8 @@ edition = "2024"
 description = "A console-based binary file diff viewer"
 
 [dependencies]
+
+[profile.release]
+strip = true      # Removes debug symbols
+lto = true        # Enables Link Time Optimization
+codegen-units = 1 # Improves optimization at the cost of compile time
