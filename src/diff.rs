@@ -148,18 +148,6 @@ impl DiffReport {
         self.left.bytes.len().max(self.right.bytes.len())
     }
 
-    /// Hex digit width required to render offsets cleanly (`4`, `6`, or `8`).
-    pub fn offset_digits(&self) -> usize {
-        let max_off = self.max_len().saturating_sub(1);
-        if max_off <= 0xFFFF {
-            4
-        } else if max_off <= 0xFF_FFFF {
-            6
-        } else {
-            8
-        }
-    }
-
     /// Byte-level relationship at `offset`.
     pub fn relation_at(&self, offset: usize) -> ByteRelation {
         match (self.left.bytes.get(offset), self.right.bytes.get(offset)) {
@@ -349,7 +337,6 @@ mod tests {
         let empty_r = FileData::from_bytes("r.bin", Vec::new());
         let both_empty = DiffReport::compute(empty_l, empty_r);
         assert_eq!(both_empty.max_len(), 0);
-        assert_eq!(both_empty.offset_digits(), 4);
         assert!(both_empty.hunks.is_empty());
         assert!((both_empty.identical_pct - 100.0).abs() < f64::EPSILON);
 

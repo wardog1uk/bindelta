@@ -9,11 +9,9 @@ use unix as platform;
 use windows as platform;
 
 use std::env;
-use std::fmt::Write as _;
 use std::io;
 
-use crate::app::{Action, AppState};
-use crate::ui::render_lines;
+use crate::viewer::{FrameDiffer, Navigation, Viewer};
 
 const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
 const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m";
@@ -75,27 +73,25 @@ pub fn query_terminal_size() -> (usize, usize) {
     (120, 32)
 }
 
-/// Open the host OS **Terminal** and run a **Terminal Session** until exit.
-pub fn run_session(state: &mut AppState) -> io::Result<()> {
+/// Open the host OS **Terminal** and run a **Terminal Session** over `viewer` until exit.
+pub fn run_session(viewer: &mut Viewer) -> io::Result<()> {
     let mut terminal = platform::OsTerminal::open()?;
-    run_session_with(&mut terminal, state)
+    run_session_with(&mut terminal, viewer)
 }
 
-/// Run a **Terminal Session** over any **Terminal** adapter until quit or EOF.
-pub fn run_session_with<T: Terminal>(terminal: &mut T, state: &mut AppState) -> io::Result<()> {
+/// Run a **Terminal Session** over any **Terminal** adapter and [`Viewer`] until quit or EOF.
+pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> io::Result<()> {
     let guard = ScreenGuard::enter(terminal)?;
-    let mut screen = ScreenBuffer::default();
+    let mut differ = FrameDiffer::new();
     let mut events = Vec::with_capacity(16);
 
-    let mut size = guard.terminal.size();
+    let (init_w, init_h) = guard.terminal.size();
+    viewer.resize(init_w, init_h);
     let mut dirty = true;
 
     loop {
         if dirty {
-            let (width, height) = size;
-            let next_lines = render_lines(state, width, height);
-            let patch = screen.diff_frame(width, height, next_lines);
-            if !patch.is_empty() {
+            if let Some(patch) = differ.render_patch(viewer) {
                 guard.terminal.write_output(patch.as_bytes())?;
             }
             dirty = false;
@@ -114,20 +110,18 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, state: &mut AppState) -> 
                     break;
                 }
                 TerminalEvent::Resize(w, h) => {
-                    if w > 0 && h > 0 && (w, h) != size {
-                        size = (w, h);
-                        dirty = true;
-                    }
+                    dirty |= viewer.resize(w, h);
                 }
-                TerminalEvent::Key(key) => {
-                    if let Some(action) = map_key(key) {
-                        if !state.apply(action, size.0, size.1) {
-                            should_exit = true;
-                            break;
-                        }
-                        dirty = true;
+                TerminalEvent::Key(key) => match map_key(key) {
+                    Some(SessionCommand::Exit) => {
+                        should_exit = true;
+                        break;
                     }
-                }
+                    Some(SessionCommand::Navigate(nav)) => {
+                        dirty |= viewer.navigate(nav);
+                    }
+                    None => {}
+                },
             }
         }
 
@@ -173,62 +167,32 @@ impl<T: Terminal> Drop for ScreenGuard<'_, T> {
     }
 }
 
-/// Single cross-platform keymap translating normalized [`Key`]s into [`Action`]s.
-fn map_key(key: Key) -> Option<Action> {
+enum SessionCommand {
+    Exit,
+    Navigate(Navigation),
+}
+
+/// Single cross-platform keymap translating normalized [`Key`]s into session or navigation commands.
+fn map_key(key: Key) -> Option<SessionCommand> {
     match key {
-        Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') | Key::Escape => Some(Action::Quit),
-        Key::Left | Key::Char('h' | 'H') => Some(Action::MoveBytes(-1)),
-        Key::Right | Key::Char('l' | 'L') => Some(Action::MoveBytes(1)),
-        Key::Up | Key::Char('k' | 'K') => Some(Action::MoveRows(-1)),
-        Key::Down | Key::Char('j' | 'J') => Some(Action::MoveRows(1)),
-        Key::PageUp | Key::Ctrl('u' | 'U') => Some(Action::PageUp),
-        Key::PageDown | Key::Ctrl('d' | 'D') => Some(Action::PageDown),
-        Key::Home | Key::Char('g') => Some(Action::JumpStart),
-        Key::End | Key::Char('G') => Some(Action::JumpEnd),
-        Key::Tab | Key::Char('n' | 'N') => Some(Action::NextHunk),
-        Key::BackTab | Key::Char('p' | 'P') => Some(Action::PrevHunk),
+        Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') | Key::Escape => Some(SessionCommand::Exit),
+        Key::Left | Key::Char('h' | 'H') => {
+            Some(SessionCommand::Navigate(Navigation::MoveBytes(-1)))
+        }
+        Key::Right | Key::Char('l' | 'L') => {
+            Some(SessionCommand::Navigate(Navigation::MoveBytes(1)))
+        }
+        Key::Up | Key::Char('k' | 'K') => Some(SessionCommand::Navigate(Navigation::MoveRows(-1))),
+        Key::Down | Key::Char('j' | 'J') => Some(SessionCommand::Navigate(Navigation::MoveRows(1))),
+        Key::PageUp | Key::Ctrl('u' | 'U') => Some(SessionCommand::Navigate(Navigation::PageUp)),
+        Key::PageDown | Key::Ctrl('d' | 'D') => {
+            Some(SessionCommand::Navigate(Navigation::PageDown))
+        }
+        Key::Home | Key::Char('g') => Some(SessionCommand::Navigate(Navigation::JumpStart)),
+        Key::End | Key::Char('G') => Some(SessionCommand::Navigate(Navigation::JumpEnd)),
+        Key::Tab | Key::Char('n' | 'N') => Some(SessionCommand::Navigate(Navigation::NextHunk)),
+        Key::BackTab | Key::Char('p' | 'P') => Some(SessionCommand::Navigate(Navigation::PrevHunk)),
         _ => None,
-    }
-}
-
-/// Double-buffered terminal frame differ that emits ANSI updates only for changed rows.
-#[derive(Debug, Default)]
-struct ScreenBuffer {
-    width: usize,
-    height: usize,
-    lines: Vec<String>,
-}
-
-impl ScreenBuffer {
-    fn diff_frame(&mut self, width: usize, height: usize, next_lines: Vec<String>) -> String {
-        if self.lines.is_empty()
-            || self.width != width
-            || self.height != height
-            || self.lines.len() != next_lines.len()
-        {
-            let mut out = String::from("\x1b[?2026h\x1b[H\x1b[2J");
-            for (idx, line) in next_lines.iter().enumerate() {
-                let _ = write!(out, "\x1b[{};1H{line}", idx + 1);
-            }
-            out.push_str("\x1b[?2026l");
-            self.width = width;
-            self.height = height;
-            self.lines = next_lines;
-            return out;
-        }
-
-        let mut body = String::new();
-        for (idx, (prev, next)) in self.lines.iter().zip(&next_lines).enumerate() {
-            if prev != next {
-                let _ = write!(body, "\x1b[{};1H{next}", idx + 1);
-            }
-        }
-        if body.is_empty() {
-            return String::new();
-        }
-
-        self.lines = next_lines;
-        format!("\x1b[?2026h{body}\x1b[?2026l")
     }
 }
 
@@ -335,7 +299,7 @@ mod tests {
         }
     }
 
-    fn sample_state() -> AppState {
+    fn sample_viewer() -> Viewer {
         let left = vec![0x41; 512];
         let mut right = left.clone();
         right[4] = 0x42;
@@ -345,15 +309,15 @@ mod tests {
             FileData::from_bytes("a.bin", left),
             FileData::from_bytes("b.bin", right),
         );
-        AppState::new(report)
+        Viewer::new(report, 120, 32)
     }
 
     #[test]
     fn session_enters_draws_initial_frame_and_exits_cleanly_on_quit() {
-        let mut state = sample_state();
+        let mut viewer = sample_viewer();
         let mut fake = FakeTerminal::new((120, 32), [vec![TerminalEvent::Key(Key::Char('q'))]]);
 
-        run_session_with(&mut fake, &mut state).unwrap();
+        run_session_with(&mut fake, &mut viewer).unwrap();
 
         assert_eq!(fake.writes.len(), 3);
         assert_eq!(fake.writes[0].as_bytes(), ANSI_ENTER);
@@ -366,7 +330,7 @@ mod tests {
 
     #[test]
     fn session_handles_navigation_keybindings_and_emits_partial_row_redraws() {
-        let mut state = sample_state();
+        let mut viewer = sample_viewer();
         let (w, h) = (120, 32);
         let mut fake = FakeTerminal::new(
             (w, h),
@@ -391,9 +355,9 @@ mod tests {
             ],
         );
 
-        run_session_with(&mut fake, &mut state).unwrap();
+        run_session_with(&mut fake, &mut viewer).unwrap();
 
-        assert_eq!(state.cursor, 0);
+        assert_eq!(viewer.cursor(), 0);
         // First single-byte step (write index 2) must be a partial redraw without clearing.
         let step_patch = &fake.writes[2];
         assert!(step_patch.starts_with("\x1b[?2026h"));
@@ -409,7 +373,7 @@ mod tests {
 
     #[test]
     fn session_coalesces_batches_skips_unmapped_keys_and_short_circuits_on_quit() {
-        let mut state = sample_state(); // starts at 4
+        let mut viewer = sample_viewer(); // starts at 4
         let mut fake = FakeTerminal::new(
             (120, 32),
             [
@@ -430,9 +394,9 @@ mod tests {
             ],
         );
 
-        run_session_with(&mut fake, &mut state).unwrap();
+        run_session_with(&mut fake, &mut viewer).unwrap();
 
-        assert_eq!(state.cursor, 8);
+        assert_eq!(viewer.cursor(), 8);
         // Expected writes: ANSI_ENTER, initial frame, one coalesced diff, ANSI_EXIT.
         assert_eq!(fake.writes.len(), 4);
         assert!(!fake.writes[2].contains("\x1b[2J"));
@@ -440,41 +404,46 @@ mod tests {
     }
 
     #[test]
-    fn session_redraws_full_frame_on_resize_and_ignores_unchanged_dimensions() {
-        let mut state = sample_state();
-        let mut fake = FakeTerminal::new(
-            (120, 32),
+    fn session_syncs_initial_size_handles_resize_and_reuses_viewer_cleanly() {
+        let mut viewer = sample_viewer(); // initially 120x32
+        // First session runs on an 80x24 terminal and resizes to 100x28.
+        let mut fake1 = FakeTerminal::new(
+            (80, 24),
             [
-                vec![TerminalEvent::Resize(120, 32)], // identical size -> no redraw
-                vec![TerminalEvent::Resize(0, 0)],    // invalid zero size -> ignored
-                vec![TerminalEvent::Resize(80, 24)],  // real resize -> full clear + redraw
-                vec![TerminalEvent::Eof],             // clean EOF exit
+                vec![TerminalEvent::Resize(80, 24)], // unchanged -> no redraw
+                vec![TerminalEvent::Resize(0, 0)],   // invalid zero size -> ignored
+                vec![TerminalEvent::Resize(100, 28)],
+                vec![TerminalEvent::Eof],
             ],
         );
 
-        run_session_with(&mut fake, &mut state).unwrap();
+        run_session_with(&mut fake1, &mut viewer).unwrap();
+        assert_eq!(viewer.size(), (100, 28));
+        assert_eq!(fake1.writes.len(), 4);
+        assert!(fake1.writes[1].contains("\x1b[24;1H"));
+        assert!(!fake1.writes[1].contains("\x1b[25;1H"));
+        assert!(fake1.writes[2].contains("\x1b[2J"));
+        assert!(fake1.writes[2].contains("\x1b[28;1H"));
 
-        // Writes: ANSI_ENTER, initial 120x32 frame, resized 80x24 full frame, ANSI_EXIT.
-        assert_eq!(fake.writes.len(), 4);
-        assert!(fake.writes[2].contains("\x1b[2J"));
-        assert!(fake.writes[2].contains("\x1b[24;1H"));
-        assert!(!fake.writes[2].contains("\x1b[25;1H"));
-        assert_eq!(fake.writes[3].as_bytes(), ANSI_EXIT);
+        // Second session on the same Viewer at the same size still draws a full initial frame.
+        let mut fake2 = FakeTerminal::new((100, 28), [vec![TerminalEvent::Key(Key::Char('q'))]]);
+        run_session_with(&mut fake2, &mut viewer).unwrap();
+        assert!(fake2.writes[1].starts_with("\x1b[?2026h\x1b[H\x1b[2J"));
     }
 
     #[test]
     fn session_skips_write_when_action_leaves_frame_unchanged() {
-        let mut state = sample_state();
+        let mut viewer = sample_viewer();
         let mut fake = FakeTerminal::new(
             (120, 32),
             [
                 vec![TerminalEvent::Key(Key::Home)], // 4 -> 0 (redraws)
-                vec![TerminalEvent::Key(Key::Left)], // clamped at 0 -> identical lines, 0 writes
+                vec![TerminalEvent::Key(Key::Left)], // clamped at 0 -> unchanged, 0 writes
                 vec![TerminalEvent::Key(Key::Char('q'))],
             ],
         );
 
-        run_session_with(&mut fake, &mut state).unwrap();
+        run_session_with(&mut fake, &mut viewer).unwrap();
 
         // Writes: ANSI_ENTER, initial frame, Home frame, ANSI_EXIT (Left emitted nothing).
         assert_eq!(fake.writes.len(), 4);
@@ -485,10 +454,10 @@ mod tests {
         // Normal exit ordering
         let log = Arc::new(Mutex::new(Vec::new()));
         {
-            let mut state = sample_state();
+            let mut viewer = sample_viewer();
             let mut fake = FakeTerminal::new((120, 32), [vec![TerminalEvent::Key(Key::Char('q'))]])
                 .with_lifecycle_log(Arc::clone(&log));
-            run_session_with(&mut fake, &mut state).unwrap();
+            run_session_with(&mut fake, &mut viewer).unwrap();
         }
         assert_eq!(
             *log.lock().unwrap(),
@@ -498,7 +467,7 @@ mod tests {
         // Read error ordering: original error propagates, ANSI exit still runs before OS restore.
         let err_log = Arc::new(Mutex::new(Vec::new()));
         let err = {
-            let mut state = sample_state();
+            let mut viewer = sample_viewer();
             let mut fake = FakeTerminal::with_results(
                 (120, 32),
                 [Err(io::Error::new(
@@ -507,7 +476,7 @@ mod tests {
                 ))],
             )
             .with_lifecycle_log(Arc::clone(&err_log));
-            run_session_with(&mut fake, &mut state).unwrap_err()
+            run_session_with(&mut fake, &mut viewer).unwrap_err()
         };
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(
@@ -519,17 +488,17 @@ mod tests {
     #[test]
     fn session_propagates_exit_write_error_and_tears_down_on_mid_write_error() {
         // Failure during explicit ANSI_EXIT (write index 2) must propagate to caller.
-        let mut state = sample_state();
+        let mut viewer = sample_viewer();
         let mut fake = FakeTerminal::new((120, 32), [vec![TerminalEvent::Key(Key::Char('q'))]])
             .fail_write_on(2);
-        let exit_err = run_session_with(&mut fake, &mut state).unwrap_err();
+        let exit_err = run_session_with(&mut fake, &mut viewer).unwrap_err();
         assert_eq!(exit_err.kind(), io::ErrorKind::BrokenPipe);
 
         // Failure during initial frame draw (write index 1) must still emit ANSI_EXIT on drop.
-        let mut state = sample_state();
+        let mut viewer = sample_viewer();
         let mut fake = FakeTerminal::new((120, 32), [vec![TerminalEvent::Key(Key::Char('q'))]])
             .fail_write_on(1);
-        let mid_err = run_session_with(&mut fake, &mut state).unwrap_err();
+        let mid_err = run_session_with(&mut fake, &mut viewer).unwrap_err();
         assert_eq!(mid_err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
     }

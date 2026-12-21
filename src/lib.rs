@@ -1,16 +1,15 @@
-pub mod app;
 pub mod cli;
 pub mod diff;
 pub mod term;
-pub mod ui;
+pub mod viewer;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
 pub use cli::{Command, USAGE, parse_args};
 
-use crate::app::AppState;
 use crate::diff::{DiffReport, FileData};
+use crate::viewer::Viewer;
 
 /// Load both binary files and launch the interactive viewer (or print a static frame if non-TTY).
 pub fn run_diff(left: &Path, right: &Path) -> Result<(), String> {
@@ -20,13 +19,14 @@ pub fn run_diff(left: &Path, right: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to read '{}': {e}", right.display()))?;
 
     let report = DiffReport::compute(left_data, right_data);
-    let mut state = AppState::new(report);
+    let (width, height) = term::query_terminal_size();
 
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        term::run_session(&mut state).map_err(|e| format!("terminal error: {e}"))?;
+        let mut viewer = Viewer::new(report, width, height);
+        term::run_session(&mut viewer).map_err(|e| format!("terminal error: {e}"))?;
     } else {
-        let (width, height) = term::query_terminal_size();
-        println!("{}", ui::render_frame(&mut state, width, height));
+        let viewer = Viewer::new(report, width, height);
+        println!("{}", viewer.render_frame());
     }
 
     Ok(())
