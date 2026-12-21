@@ -11,7 +11,7 @@ A console-based binary file diff viewer written in Rust.
 - `src/diff.rs` — binary loading, entropy/FNV-1a metrics, and hunk grouping
 - `src/app.rs` — interactive cursor and scroll navigation state
 - `src/ui.rs` — 24-bit TrueColor side-by-side dashboard renderer
-- `src/term.rs` — `stty`-based raw terminal mode, resize query, and input decoder
+- `src/term.rs` — cross-platform raw terminal mode, resize handling, and input decoder (Win32 Console API on Windows, `stty`/POSIX on Unix)
 
 ## Usage
 

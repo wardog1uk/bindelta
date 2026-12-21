@@ -1,16 +1,15 @@
 use std::env;
-use std::ffi::{c_int, c_short, c_ulong, c_ushort};
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, Write};
 
 use crate::app::{Action, AppState};
 use crate::ui::render_lines;
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use super::*;
+    use std::ffi::{c_int, c_short, c_ulong, c_ushort};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     pub const STDIN_FILENO: c_int = 0;
     pub const STDOUT_FILENO: c_int = 1;
@@ -130,24 +129,427 @@ mod sys {
     }
 }
 
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::zeroed;
+
+    use crate::app::Action;
+
+    pub type Handle = *mut c_void;
+
+    pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
+    pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
+    pub const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // -12
+
+    pub const ENABLE_WINDOW_INPUT: u32 = 0x0008;
+    pub const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+    pub const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+    pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+    pub const KEY_EVENT: u16 = 0x0001;
+    pub const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
+
+    pub const RIGHT_ALT_PRESSED: u32 = 0x0001;
+    pub const LEFT_ALT_PRESSED: u32 = 0x0002;
+    pub const RIGHT_CTRL_PRESSED: u32 = 0x0004;
+    pub const LEFT_CTRL_PRESSED: u32 = 0x0008;
+    pub const SHIFT_PRESSED: u32 = 0x0010;
+
+    pub const VK_TAB: u16 = 0x09;
+    pub const VK_ESCAPE: u16 = 0x1B;
+    pub const VK_PRIOR: u16 = 0x21;
+    pub const VK_NEXT: u16 = 0x22;
+    pub const VK_END: u16 = 0x23;
+    pub const VK_HOME: u16 = 0x24;
+    pub const VK_LEFT: u16 = 0x25;
+    pub const VK_UP: u16 = 0x26;
+    pub const VK_RIGHT: u16 = 0x27;
+    pub const VK_DOWN: u16 = 0x28;
+    pub const VK_C: u16 = 0x43;
+    pub const VK_D: u16 = 0x44;
+    pub const VK_U: u16 = 0x55;
+
+    pub const CP_UTF8: u32 = 65001;
+
+    const ERROR_BROKEN_PIPE: i32 = 109;
+    const ERROR_HANDLE_EOF: i32 = 38;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Coord {
+        pub x: i16,
+        pub y: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SmallRect {
+        pub left: i16,
+        pub top: i16,
+        pub right: i16,
+        pub bottom: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ConsoleScreenBufferInfo {
+        pub dw_size: Coord,
+        pub dw_cursor_position: Coord,
+        pub w_attributes: u16,
+        pub sr_window: SmallRect,
+        pub dw_maximum_window_size: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KeyEventRecord {
+        pub b_key_down: i32,
+        pub w_repeat_count: u16,
+        pub w_virtual_key_code: u16,
+        pub w_virtual_scan_code: u16,
+        pub u_char: u16,
+        pub dw_control_key_state: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct MouseEventRecord {
+        pub dw_mouse_position: Coord,
+        pub dw_button_state: u32,
+        pub dw_control_key_state: u32,
+        pub dw_event_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct WindowBufferSizeRecord {
+        pub dw_size: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union InputEvent {
+        pub key_event: KeyEventRecord,
+        pub mouse_event: MouseEventRecord,
+        pub window_buffer_size_event: WindowBufferSizeRecord,
+        pub menu_event: u32,
+        pub focus_event: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct InputRecord {
+        pub event_type: u16,
+        pub event: InputEvent,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetStdHandle(n_std_handle: u32) -> Handle;
+        pub fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
+        pub fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
+        pub fn GetConsoleScreenBufferInfo(
+            h_console_output: Handle,
+            lp_console_screen_buffer_info: *mut ConsoleScreenBufferInfo,
+        ) -> i32;
+        pub fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        pub fn ReadConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *mut InputRecord,
+            n_length: u32,
+            lp_number_of_events_read: *mut u32,
+        ) -> i32;
+        pub fn GetConsoleOutputCP() -> u32;
+        pub fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+    }
+
+    pub fn is_valid_handle(h: Handle) -> bool {
+        !h.is_null() && h != std::ptr::without_provenance_mut(usize::MAX)
+    }
+
+    pub fn std_handle(kind: u32) -> io::Result<Handle> {
+        // SAFETY: `GetStdHandle` is safe to call with standard handle constants.
+        let handle = unsafe { GetStdHandle(kind) };
+        if is_valid_handle(handle) {
+            Ok(handle)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn get_console_mode(handle: Handle) -> io::Result<u32> {
+        let mut mode = 0u32;
+        // SAFETY: `handle` is a valid Win32 handle and `mode` is writable.
+        if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+            Ok(mode)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn set_console_mode(handle: Handle, mode: u32) -> io::Result<()> {
+        // SAFETY: `handle` is a valid Win32 console handle.
+        if unsafe { SetConsoleMode(handle, mode) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn query_console_size() -> Option<(usize, usize)> {
+        for kind in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let Ok(handle) = std_handle(kind) else {
+                continue;
+            };
+            // SAFETY: `ConsoleScreenBufferInfo` is a plain C struct safe to zero-initialize.
+            let mut info: ConsoleScreenBufferInfo = unsafe { zeroed() };
+            // SAFETY: `handle` is valid and `info` points to an initialized buffer.
+            if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } != 0 {
+                let cols = i32::from(info.sr_window.right) - i32::from(info.sr_window.left) + 1;
+                let rows = i32::from(info.sr_window.bottom) - i32::from(info.sr_window.top) + 1;
+                if cols > 0 && rows > 0 {
+                    return Some((cols as usize, rows as usize));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn decode_key_event(key: &KeyEventRecord) -> Option<Action> {
+        if key.b_key_down == 0 {
+            return None;
+        }
+
+        let ctrl = (key.dw_control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+        let alt = (key.dw_control_key_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+        let shift = (key.dw_control_key_state & SHIFT_PRESSED) != 0;
+
+        match key.u_char {
+            0x03 => return Some(Action::Quit),
+            0x15 => return Some(Action::PageUp),
+            0x04 => return Some(Action::PageDown),
+            _ => {}
+        }
+
+        if ctrl && !alt {
+            return match key.w_virtual_key_code {
+                VK_C => Some(Action::Quit),
+                VK_U => Some(Action::PageUp),
+                VK_D => Some(Action::PageDown),
+                _ => None,
+            };
+        }
+
+        match key.w_virtual_key_code {
+            VK_ESCAPE => return Some(Action::Quit),
+            VK_LEFT => return Some(Action::MoveBytes(-1)),
+            VK_RIGHT => return Some(Action::MoveBytes(1)),
+            VK_UP => return Some(Action::MoveRows(-1)),
+            VK_DOWN => return Some(Action::MoveRows(1)),
+            VK_PRIOR => return Some(Action::PageUp),
+            VK_NEXT => return Some(Action::PageDown),
+            VK_HOME => return Some(Action::JumpStart),
+            VK_END => return Some(Action::JumpEnd),
+            VK_TAB => {
+                return Some(if shift {
+                    Action::PrevHunk
+                } else {
+                    Action::NextHunk
+                });
+            }
+            _ => {}
+        }
+
+        if alt {
+            return None;
+        }
+
+        match char::from_u32(u32::from(key.u_char)) {
+            Some('\x1b' | 'q' | 'Q') => Some(Action::Quit),
+            Some('h' | 'H') => Some(Action::MoveBytes(-1)),
+            Some('l' | 'L') => Some(Action::MoveBytes(1)),
+            Some('k' | 'K') => Some(Action::MoveRows(-1)),
+            Some('j' | 'J') => Some(Action::MoveRows(1)),
+            Some('g') => Some(Action::JumpStart),
+            Some('G') => Some(Action::JumpEnd),
+            Some('\t' | 'n' | 'N') => Some(Action::NextHunk),
+            Some('p' | 'P') => Some(Action::PrevHunk),
+            _ => None,
+        }
+    }
+
+    pub enum PollOutcome {
+        Events { resized: bool },
+        Timeout,
+        Eof,
+    }
+
+    pub fn poll_console_events(
+        stdin_handle: Handle,
+        timeout_ms: u32,
+        actions: &mut Vec<Action>,
+    ) -> io::Result<PollOutcome> {
+        actions.clear();
+
+        // SAFETY: `stdin_handle` is a valid console input handle.
+        match unsafe { WaitForSingleObject(stdin_handle, timeout_ms) } {
+            WAIT_TIMEOUT => return Ok(PollOutcome::Timeout),
+            WAIT_OBJECT_0 => {}
+            WAIT_FAILED => return Err(io::Error::last_os_error()),
+            _ => return Ok(PollOutcome::Timeout),
+        }
+
+        // SAFETY: `InputRecord` is a plain C struct/union safe to zero-initialize.
+        let mut records: [InputRecord; 16] = unsafe { zeroed() };
+        let mut read_count = 0u32;
+        // SAFETY: `records` has capacity 16 and `read_count` is a valid out-pointer.
+        let ok = unsafe {
+            ReadConsoleInputW(
+                stdin_handle,
+                records.as_mut_ptr(),
+                records.len() as u32,
+                &mut read_count,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF)
+            ) {
+                return Ok(PollOutcome::Eof);
+            }
+            return Err(err);
+        }
+
+        let mut resized = false;
+        for record in &records[..(read_count as usize).min(records.len())] {
+            match record.event_type {
+                KEY_EVENT => {
+                    // SAFETY: `event_type == KEY_EVENT` selects the `key_event` union field.
+                    let key = unsafe { record.event.key_event };
+                    if let Some(action) = decode_key_event(&key) {
+                        let repeats = usize::from(key.w_repeat_count.clamp(1, 64));
+                        for _ in 0..repeats {
+                            actions.push(action);
+                        }
+                    }
+                }
+                WINDOW_BUFFER_SIZE_EVENT => {
+                    resized = true;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(PollOutcome::Events { resized })
+    }
+}
+
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitEvent {
     Input,
+    #[cfg(target_os = "linux")]
     Resized,
+    #[cfg(target_os = "linux")]
     Timeout,
+    #[cfg(target_os = "linux")]
     Eof,
 }
 
 /// RAII guard that switches the terminal into raw alternate-screen mode and restores it on drop.
+#[cfg(windows)]
+pub struct TerminalGuard {
+    stdin_handle: win::Handle,
+    stdout_handle: win::Handle,
+    saved_in_mode: u32,
+    saved_out_mode: u32,
+    saved_output_cp: Option<u32>,
+}
+
+#[cfg(windows)]
+impl TerminalGuard {
+    /// Enter raw mode, enable ANSI/VT output, switch to the alternate screen buffer, and hide the cursor.
+    pub fn enter() -> io::Result<Self> {
+        let stdin_handle = win::std_handle(win::STD_INPUT_HANDLE)?;
+        let stdout_handle = win::std_handle(win::STD_OUTPUT_HANDLE)?;
+        let saved_in_mode = win::get_console_mode(stdin_handle)?;
+        let saved_out_mode = win::get_console_mode(stdout_handle)?;
+
+        // SAFETY: `GetConsoleOutputCP` and `SetConsoleOutputCP` have no pointer preconditions.
+        let prev_cp = unsafe { win::GetConsoleOutputCP() };
+        let saved_output_cp = if prev_cp != 0 && prev_cp != win::CP_UTF8 {
+            if unsafe { win::SetConsoleOutputCP(win::CP_UTF8) } != 0 {
+                Some(prev_cp)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let guard = Self {
+            stdin_handle,
+            stdout_handle,
+            saved_in_mode,
+            saved_out_mode,
+            saved_output_cp,
+        };
+
+        let out_mode =
+            saved_out_mode | win::ENABLE_PROCESSED_OUTPUT | win::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        win::set_console_mode(stdout_handle, out_mode)?;
+
+        let in_mode = win::ENABLE_WINDOW_INPUT | win::ENABLE_EXTENDED_FLAGS;
+        win::set_console_mode(stdin_handle, in_mode)?;
+
+        let mut out = io::stdout();
+        out.write_all(b"\x1b[?1049h\x1b[?25l")?;
+        out.flush()?;
+
+        Ok(guard)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m");
+        let _ = out.flush();
+
+        let _ = win::set_console_mode(self.stdin_handle, self.saved_in_mode);
+        let _ = win::set_console_mode(self.stdout_handle, self.saved_out_mode);
+        if let Some(cp) = self.saved_output_cp {
+            // SAFETY: restores the previous console output code page.
+            unsafe {
+                let _ = win::SetConsoleOutputCP(cp);
+            }
+        }
+    }
+}
+
+/// RAII guard that switches the terminal into raw alternate-screen mode and restores it on drop.
+#[cfg(not(windows))]
 pub struct TerminalGuard {
     saved_stty: Option<String>,
     #[cfg(target_os = "linux")]
     _sigwinch: sys::SigwinchGuard,
 }
 
+#[cfg(not(windows))]
 impl TerminalGuard {
     /// Enter raw mode, switch to the alternate screen buffer, and hide the cursor.
     pub fn enter() -> io::Result<Self> {
+        use std::process::{Command, Stdio};
+
         let saved = Command::new("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
@@ -178,8 +580,11 @@ impl TerminalGuard {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        use std::process::{Command, Stdio};
+
         if let Some(ref mode) = self.saved_stty {
             let _ = Command::new("stty")
                 .arg(mode)
@@ -197,28 +602,39 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Query terminal `(columns, rows)` via `ioctl(TIOCGWINSZ)`, `stty size`, `COLUMNS`/`LINES`,
-/// or `(120, 32)` fallback.
+/// Query terminal `(columns, rows)` via native OS APIs (`GetConsoleScreenBufferInfo` on Windows,
+/// `ioctl(TIOCGWINSZ)` on Linux, `stty size` on other Unix), `COLUMNS`/`LINES`, or `(120, 32)`
+/// fallback.
 pub fn query_terminal_size() -> (usize, usize) {
+    #[cfg(windows)]
+    if let Some(size) = win::query_console_size() {
+        return size;
+    }
+
     #[cfg(target_os = "linux")]
     if let Some(size) = sys::query_winsize() {
         return size;
     }
 
-    if let Ok(out) = Command::new("stty")
-        .arg("size")
-        .stdin(Stdio::inherit())
-        .output()
-        && out.status.success()
+    #[cfg(not(windows))]
     {
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let mut parts = txt.split_whitespace();
-        if let (Some(r), Some(c)) = (parts.next(), parts.next())
-            && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
-            && rows > 0
-            && cols > 0
+        use std::process::{Command, Stdio};
+
+        if let Ok(out) = Command::new("stty")
+            .arg("size")
+            .stdin(Stdio::inherit())
+            .output()
+            && out.status.success()
         {
-            return (cols, rows);
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut parts = txt.split_whitespace();
+            if let (Some(r), Some(c)) = (parts.next(), parts.next())
+                && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
+                && rows > 0
+                && cols > 0
+            {
+                return (cols, rows);
+            }
         }
     }
 
@@ -300,6 +716,7 @@ impl ScreenBuffer {
     }
 }
 
+#[cfg(not(windows))]
 fn wait_for_input_or_resize() -> io::Result<WaitEvent> {
     #[cfg(target_os = "linux")]
     {
@@ -312,7 +729,63 @@ fn wait_for_input_or_resize() -> io::Result<WaitEvent> {
 }
 
 /// Run the interactive terminal event loop until the user quits or input closes.
+#[cfg(windows)]
 pub fn run_interactive(state: &mut AppState) -> io::Result<()> {
+    let guard = TerminalGuard::enter()?;
+    let mut stdout = io::stdout();
+    let mut screen = ScreenBuffer::default();
+    let mut actions = Vec::with_capacity(16);
+
+    let mut size = query_terminal_size();
+    let mut dirty = true;
+
+    loop {
+        if dirty {
+            let (width, height) = size;
+            let next_lines = render_lines(state, width, height);
+            let patch = screen.diff_frame(width, height, next_lines);
+            if !patch.is_empty() {
+                stdout.write_all(patch.as_bytes())?;
+                stdout.flush()?;
+            }
+            dirty = false;
+        }
+
+        match win::poll_console_events(guard.stdin_handle, 100, &mut actions)? {
+            win::PollOutcome::Timeout => {
+                let next_size = query_terminal_size();
+                if next_size != size {
+                    size = next_size;
+                    dirty = true;
+                }
+            }
+            win::PollOutcome::Eof => break,
+            win::PollOutcome::Events { resized } => {
+                if resized {
+                    let next_size = query_terminal_size();
+                    if next_size != size {
+                        size = next_size;
+                        dirty = true;
+                    }
+                }
+                for &action in &actions {
+                    if !state.apply(action, size.0, size.1) {
+                        return Ok(());
+                    }
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Run the interactive terminal event loop until the user quits or input closes.
+#[cfg(not(windows))]
+pub fn run_interactive(state: &mut AppState) -> io::Result<()> {
+    use std::io::Read;
+
     let _guard = TerminalGuard::enter()?;
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -335,20 +808,15 @@ pub fn run_interactive(state: &mut AppState) -> io::Result<()> {
         }
 
         match wait_for_input_or_resize()? {
-            WaitEvent::Resized => {
+            #[cfg(target_os = "linux")]
+            WaitEvent::Resized | WaitEvent::Timeout => {
                 let next_size = query_terminal_size();
                 if next_size != size {
                     size = next_size;
                     dirty = true;
                 }
             }
-            WaitEvent::Timeout => {
-                let next_size = query_terminal_size();
-                if next_size != size {
-                    size = next_size;
-                    dirty = true;
-                }
-            }
+            #[cfg(target_os = "linux")]
             WaitEvent::Eof => break,
             WaitEvent::Input => {
                 let n = stdin.read(&mut buf)?;
@@ -481,6 +949,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sigwinch_sets_resized_flag_and_restores_handler() {
+        use std::ffi::c_int;
+
         unsafe extern "C" {
             fn raise(sig: c_int) -> c_int;
         }
@@ -491,5 +961,137 @@ mod tests {
         assert_eq!(unsafe { raise(sys::SIGWINCH) }, 0);
         assert!(sys::take_resized());
         assert!(!sys::take_resized());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_console_struct_layouts_match_abi() {
+        use std::mem::size_of;
+
+        assert_eq!(size_of::<win::Coord>(), 4);
+        assert_eq!(size_of::<win::SmallRect>(), 8);
+        assert_eq!(size_of::<win::ConsoleScreenBufferInfo>(), 22);
+        assert_eq!(size_of::<win::KeyEventRecord>(), 16);
+        assert_eq!(size_of::<win::MouseEventRecord>(), 16);
+        assert_eq!(size_of::<win::InputRecord>(), 20);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_key_decoder_maps_all_keybindings_and_ignores_key_up() {
+        let make_key = |down: bool, vk: u16, ch: u16, mods: u32| win::KeyEventRecord {
+            b_key_down: i32::from(down),
+            w_repeat_count: 1,
+            w_virtual_key_code: vk,
+            w_virtual_scan_code: 0,
+            u_char: ch,
+            dw_control_key_state: mods,
+        };
+
+        // Key-up events must be ignored
+        assert_eq!(
+            win::decode_key_event(&make_key(false, 0x51, u16::from(b'q'), 0)),
+            None
+        );
+
+        // Quit bindings
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x51, u16::from(b'q'), 0)),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_ESCAPE, 0x1B, 0)),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_C, 0x03, win::LEFT_CTRL_PRESSED)),
+            Some(Action::Quit)
+        );
+
+        // Arrow and hjkl navigation
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_LEFT, 0, 0)),
+            Some(Action::MoveBytes(-1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_RIGHT, 0, 0)),
+            Some(Action::MoveBytes(1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_UP, 0, 0)),
+            Some(Action::MoveRows(-1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_DOWN, 0, 0)),
+            Some(Action::MoveRows(1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x48, u16::from(b'h'), 0)),
+            Some(Action::MoveBytes(-1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x4C, u16::from(b'l'), 0)),
+            Some(Action::MoveBytes(1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x4B, u16::from(b'k'), 0)),
+            Some(Action::MoveRows(-1))
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x4A, u16::from(b'j'), 0)),
+            Some(Action::MoveRows(1))
+        );
+
+        // Page and file jumps
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_PRIOR, 0, 0)),
+            Some(Action::PageUp)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_U, 0x15, win::LEFT_CTRL_PRESSED)),
+            Some(Action::PageUp)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_NEXT, 0, 0)),
+            Some(Action::PageDown)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_D, 0x04, win::RIGHT_CTRL_PRESSED)),
+            Some(Action::PageDown)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_HOME, 0, 0)),
+            Some(Action::JumpStart)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x47, u16::from(b'g'), 0)),
+            Some(Action::JumpStart)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x47, u16::from(b'G'), win::SHIFT_PRESSED)),
+            Some(Action::JumpEnd)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_END, 0, 0)),
+            Some(Action::JumpEnd)
+        );
+
+        // Hunk jumps
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_TAB, u16::from(b'\t'), 0)),
+            Some(Action::NextHunk)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, win::VK_TAB, 0, win::SHIFT_PRESSED)),
+            Some(Action::PrevHunk)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x4E, u16::from(b'n'), 0)),
+            Some(Action::NextHunk)
+        );
+        assert_eq!(
+            win::decode_key_event(&make_key(true, 0x50, u16::from(b'p'), 0)),
+            Some(Action::PrevHunk)
+        );
     }
 }
