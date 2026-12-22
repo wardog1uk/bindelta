@@ -374,6 +374,52 @@ mod tests {
     }
 
     #[test]
+    fn summary_card_right_aligns_hunks_and_stretches_progress_bar() {
+        let report = sample_report();
+
+        let summary_body = |width: usize| -> String {
+            let viewer = Viewer::new(report.clone(), width, 24);
+            let frame = strip_ansi(&viewer.render_frame());
+            frame.lines().nth(1).expect("summary body line").to_string()
+        };
+
+        let line_80 = summary_body(80);
+        let line_140 = summary_body(140);
+
+        assert_eq!(line_80.chars().count(), 80);
+        assert_eq!(line_140.chars().count(), 140);
+
+        // Hunks breakdown is flush to the right border with 1-column padding.
+        assert!(
+            line_80.ends_with("DEL:0 │"),
+            "expected right-aligned hunks at 80 cols: {line_80:?}"
+        );
+        assert!(
+            line_140.ends_with("DEL:0 │"),
+            "expected right-aligned hunks at 140 cols: {line_140:?}"
+        );
+
+        let bar_chars =
+            |line: &str| -> usize { line.chars().filter(|&c| c == '█' || c == '░').count() };
+        let bar_80 = bar_chars(&line_80);
+        let bar_140 = bar_chars(&line_140);
+        assert!(
+            bar_80 > 28,
+            "expected bar to stretch beyond 28 cols: {bar_80}"
+        );
+        assert!(
+            bar_140 > bar_80 + 40,
+            "expected wider viewport to stretch bar proportionally: 80->{bar_80}, 140->{bar_140}"
+        );
+
+        // Very narrow viewport gracefully omits bar without double spacing or width mismatch.
+        let line_38 = summary_body(38);
+        assert_eq!(line_38.chars().count(), 38);
+        assert_eq!(bar_chars(&line_38), 0);
+        assert!(!line_38.contains("  "));
+    }
+
+    #[test]
     fn frame_differ_emits_full_then_minimal_patches_and_resets_across_sessions() {
         let mut viewer = Viewer::new(sample_report(), 120, 32);
         let mut differ = FrameDiffer::new();

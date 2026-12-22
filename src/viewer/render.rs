@@ -419,18 +419,27 @@ fn render_summary_card(viewer: &Viewer, layout: &Layout) -> Vec<String> {
         format!("{FG_MOD}{delta_str}{RESET}")
     };
 
-    let bar_w = layout.width.saturating_sub(62).clamp(6, 28);
+    let inner_w = layout.width.saturating_sub(2);
     let sep = if layout.width >= 96 { "  " } else { " " };
-    let summary_line = format!(
-        " {FG_SKY}{BOLD}{:.1}%{RESET} {} {FG_MOD}{}B Δ{RESET}{sep}{FG_BORDER}│{RESET}{sep}{FG_MOD}MOD:{}{RESET}{sep}{FG_SKY}STR:{}{RESET}{sep}{FG_GREEN}ADD:{}{RESET}{sep}{FG_LEFT}DEL:{}{RESET}",
-        diff.identical_pct,
-        render_progress_bar(diff.identical_pct, bar_w),
+    let left_part = format!(" {FG_SKY}{BOLD}{:.1}%{RESET}", diff.identical_pct);
+    let right_part = format!(
+        "{FG_MOD}{}B Δ{RESET}{sep}{FG_BORDER}│{RESET}{sep}{FG_MOD}MOD:{}{RESET}{sep}{FG_SKY}STR:{}{RESET}{sep}{FG_GREEN}ADD:{}{RESET}{sep}{FG_LEFT}DEL:{}{RESET} ",
         diff.total_changed_bytes,
         diff.counts.modified,
         diff.counts.string,
         diff.counts.added,
         diff.counts.deleted
     );
+    let fixed_w = visible_len(&left_part) + visible_len(&right_part);
+    let bar_w = inner_w.saturating_sub(fixed_w + 2);
+    let summary_line = if bar_w > 0 {
+        format!(
+            "{left_part} {} {right_part}",
+            render_progress_bar(diff.identical_pct, bar_w)
+        )
+    } else {
+        format!("{left_part} {right_part}")
+    };
 
     render_box(
         &format!(
