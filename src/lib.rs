@@ -3,49 +3,111 @@ mod diff;
 mod term;
 mod viewer;
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::process::ExitCode;
 
-pub use cli::{CliError, Command, format_usage, parse_args};
-
+use crate::cli::Command;
 use crate::diff::{DiffReport, FileData};
 use crate::viewer::Viewer;
 
-/// Load both binary files and launch the interactive viewer (or print a static frame if non-TTY).
-pub fn run_diff(left: &Path, right: &Path) -> Result<(), String> {
-    let size = term::query_terminal_size();
+/// Run the `bindelta` CLI using process arguments, standard streams, and host TTY detection.
+pub fn run() -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
 
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        let mut viewer = load_viewer(left, right, size)?;
-        term::run_session(&mut viewer).map_err(|e| format!("terminal error: {e}"))
+        let mut session = term::run_session;
+        run_with(
+            std::env::args_os(),
+            OutputMode::Interactive(&mut session),
+            &mut stdout,
+            &mut stderr,
+        )
     } else {
-        let mut stdout = io::stdout().lock();
-        run_diff_static(left, right, size, &mut stdout)
+        let mut query_size = term::query_terminal_size;
+        run_with(
+            std::env::args_os(),
+            OutputMode::Static(&mut query_size),
+            &mut stdout,
+            &mut stderr,
+        )
     }
 }
 
-fn load_viewer(
+enum OutputMode<'a> {
+    Static(&'a mut dyn FnMut() -> (usize, usize)),
+    Interactive(&'a mut dyn FnMut(&mut Viewer) -> io::Result<()>),
+}
+
+fn run_with<I, S>(
+    args: I,
+    mode: OutputMode<'_>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    match cli::parse_args(args) {
+        Ok(Command::Help { program }) => {
+            match writeln!(stdout, "{}", cli::format_usage(&program)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: output error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(Command::Version) => match writeln!(stdout, "{}", cli::format_version()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: output error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Diff { left, right }) => match execute_diff(&left, &right, mode, stdout) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            let _ = writeln!(stderr, "{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute_diff(
     left: &Path,
     right: &Path,
-    (width, height): (usize, usize),
-) -> Result<Viewer, String> {
+    mode: OutputMode<'_>,
+    stdout: &mut impl Write,
+) -> Result<(), String> {
+    let report = load_report(left, right)?;
+    match mode {
+        OutputMode::Interactive(run_session) => {
+            let mut viewer = Viewer::new(report, 0, 0);
+            run_session(&mut viewer).map_err(|e| format!("terminal error: {e}"))
+        }
+        OutputMode::Static(query_size) => {
+            let (width, height) = query_size();
+            let viewer = Viewer::new(report, width, height);
+            writeln!(stdout, "{}", viewer.render_frame()).map_err(|e| format!("output error: {e}"))
+        }
+    }
+}
+
+fn load_report(left: &Path, right: &Path) -> Result<DiffReport, String> {
     let left_data = FileData::from_path(left)
         .map_err(|e| format!("failed to read '{}': {e}", left.display()))?;
     let right_data = FileData::from_path(right)
         .map_err(|e| format!("failed to read '{}': {e}", right.display()))?;
-
-    let report = DiffReport::compute(left_data, right_data);
-    Ok(Viewer::new(report, width, height))
-}
-
-fn run_diff_static(
-    left: &Path,
-    right: &Path,
-    size: (usize, usize),
-    out: &mut impl Write,
-) -> Result<(), String> {
-    let viewer = load_viewer(left, right, size)?;
-    writeln!(out, "{}", viewer.render_frame()).map_err(|e| format!("output error: {e}"))
+    Ok(DiffReport::compute(left_data, right_data))
 }
 
 #[cfg(test)]
@@ -108,43 +170,208 @@ mod tests {
         }
     }
 
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_static<I, S>(args: I, size: (usize, usize)) -> (ExitCode, String, String)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut query_size = || size;
+        let code = run_with(
+            args,
+            OutputMode::Static(&mut query_size),
+            &mut stdout,
+            &mut stderr,
+        );
+        (
+            code,
+            String::from_utf8(stdout).expect("UTF-8 stdout"),
+            String::from_utf8(stderr).expect("UTF-8 stderr"),
+        )
+    }
+
     #[test]
-    fn run_diff_reports_missing_left_and_right_files() {
+    fn help_and_version_write_to_stdout_with_success_exit_code() {
+        for flag in ["-h", "--help"] {
+            let (code, stdout, stderr) = run_static(["/usr/local/bin/bdiff", flag], (120, 24));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(stderr.is_empty());
+            assert!(stdout.starts_with(&format!(
+                "{} {} - {}",
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_DESCRIPTION")
+            )));
+            assert!(stdout.contains("Usage: bdiff [OPTIONS] <LEFT> <RIGHT>"));
+            assert!(stdout.contains("bdiff original.bin modified.bin"));
+            assert!(stdout.contains("Keybindings:"));
+        }
+
+        // Blank argv[0] falls back to CARGO_PKG_NAME.
+        let (code, stdout, stderr) = run_static(["   ", "--help"], (120, 24));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(stderr.is_empty());
+        assert!(stdout.contains("Usage: bindelta [OPTIONS] <LEFT> <RIGHT>"));
+
+        for flag in ["-V", "--version"] {
+            let (code, stdout, stderr) = run_static(["bindelta", flag], (120, 24));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(stderr.is_empty());
+            assert_eq!(
+                stdout,
+                format!("{} {}\n", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+
+    #[test]
+    fn no_arguments_writes_usage_to_stderr_without_error_prefix() {
+        let (code, stdout, stderr) = run_static(["./target/debug/bindelta"], (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("Usage: bindelta [OPTIONS] <LEFT> <RIGHT>"));
+        assert!(stderr.contains("Arguments:"));
+        assert!(stderr.contains("Options:"));
+        assert!(stderr.contains("Examples:"));
+        assert!(stderr.contains("Keybindings:"));
+        assert!(!stderr.contains("error:"));
+
+        let (code, _, custom_err) = run_static(["/opt/tools/my-bindelta"], (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(custom_err.contains("Usage: my-bindelta [OPTIONS] <LEFT> <RIGHT>"));
+        assert!(custom_err.contains("my-bindelta original.bin modified.bin"));
+
+        let empty: [&str; 0] = [];
+        let (code, _, empty_err) = run_static(empty, (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(empty_err.contains("Usage: bindelta [OPTIONS] <LEFT> <RIGHT>"));
+    }
+
+    #[test]
+    fn invalid_arguments_report_diagnostics_on_stderr_without_error_prefix() {
+        let (code, stdout, stderr) = run_static(["./bindelta", "only_one.bin"], (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("bindelta: missing second file path: <RIGHT>"));
+        assert!(stderr.contains("Usage: bindelta [OPTIONS] <LEFT> <RIGHT>"));
+        assert!(stderr.contains("Try 'bindelta --help' for more information."));
+        assert!(!stderr.starts_with("error:"));
+
+        let (code, _, sep_err) = run_static(["bindelta", "--"], (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(sep_err.contains("expected two file paths: <LEFT> and <RIGHT>"));
+
+        let (code, _, extra_err) = run_static(["bindelta", "a.bin", "b.bin", "c.bin"], (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(extra_err.contains("c.bin"));
+        assert!(extra_err.contains("Usage: bindelta [OPTIONS] <LEFT> <RIGHT>"));
+
+        for bad in ["--unknown", "-x"] {
+            let (code, _, flag_err) = run_static(["bindelta", bad], (120, 24));
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(flag_err.contains(&format!("bindelta: unknown option: {bad}")));
+        }
+    }
+
+    #[test]
+    fn double_dash_treats_leading_dash_arguments_as_file_paths() {
+        let missing_left = format!("-bindelta_missing_left_{}.bin", std::process::id());
+        let missing_right = format!("--bindelta_missing_right_{}.bin", std::process::id());
+
+        let (code, stdout, stderr) =
+            run_static(["bindelta", "--", &missing_left, &missing_right], (120, 24));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(stdout.is_empty());
+        assert!(stderr.starts_with("error: failed to read '"));
+        assert!(stderr.contains(&missing_left));
+        assert!(!stderr.contains("unknown option"));
+    }
+
+    #[test]
+    fn missing_files_report_prefixed_error_without_opening_terminal() {
         let existing = TempFile::new("exists", b"hello");
         let missing = std::env::temp_dir().join(format!(
             "bindelta_definitely_missing_{}.bin",
             std::process::id()
         ));
 
-        let mut out = Vec::new();
-        let left_err = run_diff_static(&missing, &existing.path, (120, 32), &mut out).unwrap_err();
-        assert!(left_err.contains("failed to read"));
+        let mut opened_terminal = false;
+        let mut runner = |_viewer: &mut Viewer| -> io::Result<()> {
+            opened_terminal = true;
+            Ok(())
+        };
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with(
+            [
+                OsString::from("bindelta"),
+                missing.as_os_str().to_os_string(),
+                existing.path.as_os_str().to_os_string(),
+            ],
+            OutputMode::Interactive(&mut runner),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(!opened_terminal);
+        assert!(stdout.is_empty());
+        let left_err = String::from_utf8(stderr).unwrap();
+        assert!(left_err.starts_with("error: failed to read"));
         assert!(left_err.contains(&missing.display().to_string()));
 
-        let right_err = run_diff_static(&existing.path, &missing, (120, 32), &mut out).unwrap_err();
-        assert!(right_err.contains("failed to read"));
+        let (code, stdout, right_err) = run_static(
+            [
+                OsString::from("bindelta"),
+                existing.path.as_os_str().to_os_string(),
+                missing.as_os_str().to_os_string(),
+            ],
+            (120, 32),
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(stdout.is_empty());
+        assert!(right_err.starts_with("error: failed to read"));
         assert!(right_err.contains(&missing.display().to_string()));
-        assert!(out.is_empty());
     }
 
     #[test]
-    fn run_diff_static_loads_files_and_writes_full_frame() {
+    fn static_mode_loads_files_and_writes_full_frame_to_stdout() {
         let left = TempFile::new("left", b"\x00\x01\x02\x03hello");
         let right = TempFile::new("right", b"\x00\x01\xFF\x03world");
 
-        let mut out = Vec::new();
-        run_diff_static(&left.path, &right.path, (120, 24), &mut out).unwrap();
+        let (code, stdout, stderr) = run_static(
+            [
+                OsString::from("bindelta"),
+                left.path.as_os_str().to_os_string(),
+                right.path.as_os_str().to_os_string(),
+            ],
+            (120, 24),
+        );
 
-        let rendered = String::from_utf8(out).expect("UTF-8 static frame");
-        assert!(rendered.ends_with('\n'));
-        assert_eq!(rendered.lines().count(), 24);
-        assert!(rendered.contains("SIMILARITY"));
-        assert!(rendered.contains("CURSOR INSPECTOR"));
-        assert!(rendered.contains("@0x0002"));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(stderr.is_empty());
+        assert!(stdout.ends_with('\n'));
+        assert_eq!(stdout.lines().count(), 24);
+        assert!(stdout.contains("SIMILARITY"));
+        assert!(stdout.contains("CURSOR INSPECTOR"));
+        assert!(stdout.contains("@0x0002"));
     }
 
     #[test]
-    fn run_diff_loads_files_and_drives_interactive_session() {
+    fn interactive_mode_runs_session_and_reports_terminal_and_output_errors() {
         let left = TempFile::new("tty_left", b"AAAA");
         let right = TempFile::new("tty_right", b"AABA");
 
@@ -153,12 +380,62 @@ mod tests {
             writes: Vec::new(),
             sent_quit: false,
         };
-        let mut viewer = load_viewer(&left.path, &right.path, term.size()).unwrap();
-        term::run_session_with(&mut term, &mut viewer).unwrap();
+        let mut session = |viewer: &mut Viewer| term::run_session_with(&mut term, viewer);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
 
-        assert_eq!(term.writes.len(), 3);
-        assert_eq!(term.writes[0], "\x1b[?1049h\x1b[?25l");
-        assert!(term.writes[1].contains("@0x0002"));
-        assert_eq!(term.writes[2], "\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m");
+        let code = run_with(
+            [
+                OsString::from("bindelta"),
+                left.path.as_os_str().to_os_string(),
+                right.path.as_os_str().to_os_string(),
+            ],
+            OutputMode::Interactive(&mut session),
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+        assert!(term.writes.iter().any(|w| w.contains("@0x0002")));
+
+        // Terminal open/session error surfaces on stderr with "error: terminal error:" prefix.
+        let mut failing_session =
+            |_viewer: &mut Viewer| Err(io::Error::other("raw mode unavailable"));
+        let mut err_out = Vec::new();
+        let code = run_with(
+            [
+                OsString::from("bindelta"),
+                left.path.as_os_str().to_os_string(),
+                right.path.as_os_str().to_os_string(),
+            ],
+            OutputMode::Interactive(&mut failing_session),
+            &mut stdout,
+            &mut err_out,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        let err_text = String::from_utf8(err_out).unwrap();
+        assert!(err_text.starts_with("error: terminal error: raw mode unavailable"));
+
+        // Static stdout write error surfaces on stderr with "error: output error:" prefix.
+        let mut query_size = || (100, 24);
+        let mut write_err_buf = Vec::new();
+        let code = run_with(
+            [
+                OsString::from("bindelta"),
+                left.path.as_os_str().to_os_string(),
+                right.path.as_os_str().to_os_string(),
+            ],
+            OutputMode::Static(&mut query_size),
+            &mut FailingWriter,
+            &mut write_err_buf,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(write_err_buf)
+                .unwrap()
+                .starts_with("error: output error:")
+        );
     }
 }
