@@ -1,41 +1,124 @@
-/// Computed viewport geometry shared by scroll clamping, pagination, and rendering.
+/// Axis-aligned cell rectangle in viewport coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Rect {
+    pub const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+
+    pub const fn new(x: usize, y: usize, w: usize, h: usize) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    pub const fn right(self) -> usize {
+        self.x + self.w
+    }
+
+    pub const fn bottom(self) -> usize {
+        self.y + self.h
+    }
+
+    /// Interior rectangle inset by a 1-cell border on every edge.
+    pub const fn inner(self) -> Self {
+        if self.w <= 2 || self.h <= 2 {
+            Self::EMPTY
+        } else {
+            Self {
+                x: self.x + 1,
+                y: self.y + 1,
+                w: self.w - 2,
+                h: self.h - 2,
+            }
+        }
+    }
+}
+
+/// Computed viewport geometry and responsive flags shared by scroll clamping,
+/// pagination, and rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Layout {
     pub width: usize,
     pub height: usize,
-    pub view_height: usize,
     pub offset_digits: usize,
     pub stride: usize,
-    pub kpi_h: usize,
-    pub insp_h: usize,
-    pub main_h: usize,
     pub body_rows: usize,
-    pub pane_w: usize,
-    pub gutter_w: usize,
     pub pad: usize,
     pub asc_sep: usize,
     pub total_rows: usize,
+    pub summary: Rect,
+    pub left_pane: Rect,
+    pub gutter: Rect,
+    pub right_pane: Rect,
+    pub inspector: Rect,
+    pub status: Rect,
+    pub wide_gutter: bool,
+    pub wide_summary_sep: bool,
+    pub show_inspector_u32: bool,
+    pub wide_inspector_bits: bool,
 }
 
 impl Layout {
-    /// Compute all responsive layout metrics for a diff of length `max_len` at `width` x `height`.
+    /// Compute all responsive layout metrics, section rectangles, and breakpoints
+    /// for a diff of length `max_len` at `width` x `height`.
     pub(super) fn compute(max_len: usize, width: usize, height: usize) -> Self {
         let offset_digits = offset_digits(max_len);
-        let min_16_width = 2 * (offset_digits + 48 + 16 + 4) + 1;
-        let stride = if width >= min_16_width { 16 } else { 8 };
+        let (_, tight_16_total) = pane_widths(offset_digits, 16);
+        let stride = if width >= tight_16_total { 16 } else { 8 };
 
-        let view_height = height.saturating_sub(1).max(1);
+        let total_rows = if max_len == 0 {
+            0
+        } else {
+            max_len.div_ceil(stride)
+        };
+
+        if width == 0 || height == 0 {
+            return Self {
+                width,
+                height,
+                offset_digits,
+                stride,
+                body_rows: 0,
+                pad: 0,
+                asc_sep: 1,
+                total_rows,
+                summary: Rect::EMPTY,
+                left_pane: Rect::EMPTY,
+                gutter: Rect::EMPTY,
+                right_pane: Rect::EMPTY,
+                inspector: Rect::EMPTY,
+                status: Rect::EMPTY,
+                wide_gutter: false,
+                wide_summary_sep: false,
+                show_inspector_u32: false,
+                wide_inspector_bits: false,
+            };
+        }
+
+        const BOX_CHROME_ROWS: usize = 2;
+        const HEX_HEADER_ROWS: usize = 1;
+
+        let has_status = height > 1;
+        let view_height = if has_status { height - 1 } else { height };
         let kpi_h = if view_height >= 12 { 3 } else { 0 };
         let insp_h = if view_height >= 10 { 3 } else { 0 };
         let main_h = view_height.saturating_sub(kpi_h + insp_h);
-        let body_rows = main_h.saturating_sub(3);
+        let body_rows = main_h.saturating_sub(BOX_CHROME_ROWS + HEX_HEADER_ROWS);
 
-        let hex_w = if stride == 16 { 48usize } else { 23usize };
-        let asc_w = stride;
-        let comfy_box_w = (offset_digits + 1 + hex_w + 2 + asc_w + 2) + 2;
-        let comfy_total = comfy_box_w * 2 + 3;
-        let tight_box_w = (offset_digits + 1 + hex_w + 1 + asc_w) + 2;
-        let tight_total = tight_box_w * 2 + 1;
+        let (comfy_box_w, comfy_total) = comfy_pane_widths(offset_digits, stride);
+        let (tight_box_w, tight_total) = pane_widths(offset_digits, stride);
 
         let (pane_w, gutter_w, pad, asc_sep) = if width >= comfy_total {
             (comfy_box_w, 3usize, 1usize, 2usize)
@@ -45,29 +128,73 @@ impl Layout {
             (width.saturating_sub(1) / 2, 1usize, 0usize, 1usize)
         };
 
-        let total_rows = if max_len == 0 {
-            0
+        let summary = if kpi_h > 0 {
+            Rect::new(0, 0, width, kpi_h)
         } else {
-            max_len.div_ceil(stride)
+            Rect::EMPTY
+        };
+
+        let main_y = kpi_h;
+        let paired_w = pane_w * 2 + gutter_w;
+        let left_margin = width.saturating_sub(paired_w) / 2;
+        let (left_pane, gutter, right_pane) = if main_h > 0 {
+            (
+                Rect::new(left_margin, main_y, pane_w, main_h),
+                Rect::new(left_margin + pane_w, main_y, gutter_w, main_h),
+                Rect::new(left_margin + pane_w + gutter_w, main_y, pane_w, main_h),
+            )
+        } else {
+            (Rect::EMPTY, Rect::EMPTY, Rect::EMPTY)
+        };
+
+        let inspector = if insp_h > 0 {
+            Rect::new(0, main_y + main_h, width, insp_h)
+        } else {
+            Rect::EMPTY
+        };
+
+        let status = if has_status {
+            Rect::new(0, height - 1, width, 1)
+        } else {
+            Rect::EMPTY
         };
 
         Self {
             width,
             height,
-            view_height,
             offset_digits,
             stride,
-            kpi_h,
-            insp_h,
-            main_h,
             body_rows,
-            pane_w,
-            gutter_w,
             pad,
             asc_sep,
             total_rows,
+            summary,
+            left_pane,
+            gutter,
+            right_pane,
+            inspector,
+            status,
+            wide_gutter: gutter_w >= 3,
+            wide_summary_sep: width >= 96,
+            show_inspector_u32: width >= 104,
+            wide_inspector_bits: width >= 134,
         }
     }
+}
+
+/// Tight single-pane box width and combined dual-pane width for a given `stride`.
+const fn pane_widths(offset_digits: usize, stride: usize) -> (usize, usize) {
+    let hex_w = if stride == 16 { 48 } else { 23 };
+    let box_w = (offset_digits + 1 + hex_w + 1 + stride) + 2;
+    (box_w, box_w * 2 + 1)
+}
+
+/// Comfortable single-pane box width (with lead padding and wider ASCII/gutter spacing)
+/// and combined dual-pane width for a given `stride`.
+const fn comfy_pane_widths(offset_digits: usize, stride: usize) -> (usize, usize) {
+    let hex_w = if stride == 16 { 48 } else { 23 };
+    let box_w = (offset_digits + 1 + hex_w + 2 + stride + 2) + 2;
+    (box_w, box_w * 2 + 3)
 }
 
 /// Hex digit width required to render file offsets cleanly (`4`, `6`, or `8`).

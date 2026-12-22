@@ -1,45 +1,39 @@
 use crate::diff::{ByteRelation, HunkKind};
 
 use super::Viewer;
-use super::ansi::{
+use super::canvas::{
     BG_BRAND_PILL, BG_CANVAS, BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT,
-    BG_RIGHT_TINT, BG_STATUS_BAR, BG_SURFACE, BOLD, FG_BORDER, FG_BORDER_ACCENT, FG_BORDER_EMERALD,
-    FG_BORDER_ROSE, FG_DIM, FG_GREEN, FG_LEFT, FG_MOD, FG_MUTED, FG_PRIMARY, FG_RIGHT, FG_SKY,
-    FG_VIOLET, RESET, fit_line_bg, pad_center_bg, visible_len,
+    BG_RIGHT_TINT, BG_STATUS_BAR, BG_SURFACE, BoxSpec, Canvas, Color, FG_BORDER, FG_BORDER_ACCENT,
+    FG_BORDER_EMERALD, FG_BORDER_ROSE, FG_DARK, FG_DIM, FG_GREEN, FG_LEFT, FG_MOD, FG_MUTED,
+    FG_PRIMARY, FG_RIGHT, FG_SKY, FG_VIOLET, FG_WHITE, Span, Style, spans_width,
 };
-use super::layout::Layout;
+use super::layout::{Layout, Rect};
 
-/// Render the full terminal frame for `viewer` as individual width-padded ANSI lines.
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Render the full terminal frame for `viewer` as individual exact-width ANSI lines.
 pub(super) fn render_lines(viewer: &Viewer) -> Vec<String> {
     let layout = viewer.layout();
     if layout.width == 0 || layout.height == 0 {
         return Vec::new();
     }
 
-    let mut lines = Vec::with_capacity(layout.height);
-    if layout.kpi_h > 0 {
-        lines.extend(render_summary_card(viewer, &layout));
+    let mut canvas = Canvas::new(layout.width, layout.height, BG_CANVAS);
+
+    if !layout.summary.is_empty() {
+        paint_summary_card(&mut canvas, viewer, &layout);
     }
-    if layout.main_h > 0 {
-        lines.extend(render_dual_panes(viewer, &layout));
+    if !layout.left_pane.is_empty() {
+        paint_dual_panes(&mut canvas, viewer, &layout);
     }
-    if layout.insp_h > 0 {
-        lines.extend(render_inspector_card(viewer, &layout));
+    if !layout.inspector.is_empty() {
+        paint_inspector_card(&mut canvas, viewer, &layout);
+    }
+    if !layout.status.is_empty() {
+        paint_status_bar(&mut canvas, &layout);
     }
 
-    while lines.len() < layout.view_height {
-        lines.push(fit_line_bg("", layout.width, BG_CANVAS));
-    }
-    lines.truncate(layout.view_height);
-
-    if layout.height > 1 {
-        lines.push(fit_line_bg(
-            &render_status_bar(layout.width),
-            layout.width,
-            BG_STATUS_BAR,
-        ));
-    }
-    lines
+    canvas.into_lines()
 }
 
 fn truncate_plain(s: &str, max_chars: usize) -> String {
@@ -69,142 +63,6 @@ fn format_offset(off: usize, digits: usize) -> String {
     format!("{off:0digits$X}")
 }
 
-fn render_border_row(
-    corner_l: &str,
-    corner_r: &str,
-    left_label: &str,
-    right_label: &str,
-    border_fg: &str,
-    surface_bg: &str,
-    width: usize,
-) -> String {
-    let inner_w = width - 2;
-    let left_part = if left_label.is_empty() {
-        String::new()
-    } else {
-        format!("{border_fg}─{RESET} {left_label} ")
-    };
-    let mut right_part = if right_label.is_empty() {
-        String::new()
-    } else {
-        format!(" {right_label} {border_fg}─{RESET}")
-    };
-    let lw = visible_len(&left_part);
-    let mut rw = visible_len(&right_part);
-    if lw + rw > inner_w {
-        right_part.clear();
-        rw = 0;
-    }
-    let inner = if lw > inner_w {
-        fit_line_bg(&left_part, inner_w, surface_bg)
-    } else {
-        let dashes = inner_w - lw - rw;
-        format!(
-            "{left_part}{border_fg}{}{RESET}{right_part}",
-            "─".repeat(dashes)
-        )
-    };
-    let line = format!("{border_fg}{corner_l}{RESET}{inner}{border_fg}{corner_r}{RESET}");
-    fit_line_bg(&line, width, surface_bg)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_box(
-    title_left: &str,
-    title_right: &str,
-    bottom_left: &str,
-    bottom_right: &str,
-    border_fg: &str,
-    surface_bg: &str,
-    content: &[String],
-    width: usize,
-    height: usize,
-    scrollbar: Option<(usize, usize, usize)>,
-) -> Vec<String> {
-    if height == 0 || width == 0 {
-        return vec![String::new(); height];
-    }
-    if width < 4 || height < 2 {
-        return vec![fit_line_bg("", width, surface_bg); height];
-    }
-
-    let inner_w = width - 2;
-    let mut out = Vec::with_capacity(height);
-
-    out.push(render_border_row(
-        "╭",
-        "╮",
-        title_left,
-        title_right,
-        border_fg,
-        surface_bg,
-        width,
-    ));
-
-    let body_h = height - 2;
-    let (has_sb, thumb_pos, thumb_h) = match scrollbar {
-        Some((total, visible, offset)) if total > visible && visible > 0 && body_h > 0 => {
-            let th = ((visible * body_h) / total).max(1).min(body_h);
-            let max_scroll = total.saturating_sub(visible).max(1);
-            let tp = (offset.min(max_scroll) * body_h.saturating_sub(th)) / max_scroll;
-            (true, tp, th)
-        }
-        _ => (false, 0, 0),
-    };
-
-    for r in 0..body_h {
-        let body_raw = content.get(r).map(String::as_str).unwrap_or("");
-        let body_fit = fit_line_bg(body_raw, inner_w, surface_bg);
-        let right_edge = if has_sb && r >= thumb_pos && r < thumb_pos + thumb_h {
-            format!("{FG_SKY}┃{RESET}")
-        } else {
-            format!("{border_fg}│{RESET}")
-        };
-        let row = format!("{border_fg}│{RESET}{body_fit}{right_edge}");
-        out.push(fit_line_bg(&row, width, surface_bg));
-    }
-
-    out.push(render_border_row(
-        "╰",
-        "╯",
-        bottom_left,
-        bottom_right,
-        border_fg,
-        surface_bg,
-        width,
-    ));
-
-    out
-}
-
-fn hstack(
-    panes: &[Vec<String>],
-    widths: &[usize],
-    height: usize,
-    gap: usize,
-    canvas_bg: &str,
-) -> Vec<String> {
-    let mut out = Vec::with_capacity(height);
-    let gap_str = if gap > 0 {
-        format!("{canvas_bg}{}{RESET}", " ".repeat(gap))
-    } else {
-        String::new()
-    };
-    for r in 0..height {
-        let mut row = String::new();
-        for (idx, pane) in panes.iter().enumerate() {
-            if idx > 0 && gap > 0 {
-                row.push_str(&gap_str);
-            }
-            let w = widths.get(idx).copied().unwrap_or(0);
-            let cell = pane.get(r).map(String::as_str).unwrap_or("");
-            row.push_str(&fit_line_bg(cell, w, canvas_bg));
-        }
-        out.push(row);
-    }
-    out
-}
-
 fn is_printable_ascii(b: u8) -> bool {
     (0x20..=0x7E).contains(&b)
 }
@@ -226,7 +84,7 @@ fn hunk_tag(kind: HunkKind) -> &'static str {
     }
 }
 
-fn hunk_color(kind: HunkKind) -> &'static str {
+fn hunk_color(kind: HunkKind) -> Color {
     match kind {
         HunkKind::Mod => FG_MOD,
         HunkKind::Str => FG_SKY,
@@ -235,18 +93,19 @@ fn hunk_color(kind: HunkKind) -> &'static str {
     }
 }
 
-fn format_hex_byte(
+fn hex_byte_style(
     byte: Option<u8>,
     rel: ByteRelation,
     is_cursor: bool,
     is_left_side: bool,
-) -> String {
+    row_bg: Color,
+) -> Style {
     match byte {
         None => {
             if is_cursor {
-                format!("{BG_CURSOR_DIFF}--{RESET}")
+                Style::new(FG_DARK, BG_CURSOR_DIFF).bold()
             } else {
-                format!("{FG_DIM}  {RESET}")
+                Style::new(FG_DIM, row_bg)
             }
         }
         Some(b) => {
@@ -256,47 +115,41 @@ fn format_hex_byte(
                 } else {
                     BG_CURSOR_DIFF
                 };
-                format!("{bg}{b:02X}{RESET}")
+                Style::new(FG_DARK, bg).bold()
             } else {
                 match rel {
                     ByteRelation::Equal => {
-                        if b == 0 {
-                            format!("{FG_DIM}00{RESET}")
-                        } else {
-                            format!("{FG_PRIMARY}{b:02X}{RESET}")
-                        }
+                        let fg = if b == 0 { FG_DIM } else { FG_PRIMARY };
+                        Style::new(fg, row_bg)
                     }
                     ByteRelation::Modified => {
                         if is_left_side {
-                            format!("{BG_LEFT_TINT}{FG_LEFT}{BOLD}{b:02X}{RESET}")
+                            Style::new(FG_LEFT, BG_LEFT_TINT).bold()
                         } else {
-                            format!("{BG_RIGHT_TINT}{FG_GREEN}{BOLD}{b:02X}{RESET}")
+                            Style::new(FG_GREEN, BG_RIGHT_TINT).bold()
                         }
                     }
-                    ByteRelation::Added => {
-                        format!("{BG_RIGHT_TINT}{FG_GREEN}{BOLD}{b:02X}{RESET}")
-                    }
-                    ByteRelation::Deleted => {
-                        format!("{BG_LEFT_TINT}{FG_LEFT}{BOLD}{b:02X}{RESET}")
-                    }
+                    ByteRelation::Added => Style::new(FG_GREEN, BG_RIGHT_TINT).bold(),
+                    ByteRelation::Deleted => Style::new(FG_LEFT, BG_LEFT_TINT).bold(),
                 }
             }
         }
     }
 }
 
-fn format_ascii_byte(
+fn ascii_byte_style(
     byte: Option<u8>,
     rel: ByteRelation,
     is_cursor: bool,
     is_left_side: bool,
-) -> String {
+    row_bg: Color,
+) -> (char, Style) {
     match byte {
         None => {
             if is_cursor {
-                format!("{BG_CURSOR_DIFF} {RESET}")
+                (' ', Style::new(FG_DARK, BG_CURSOR_DIFF).bold())
             } else {
-                " ".to_string()
+                (' ', Style::new(FG_PRIMARY, row_bg))
             }
         }
         Some(b) => {
@@ -307,59 +160,171 @@ fn format_ascii_byte(
                 } else {
                     BG_CURSOR_DIFF
                 };
-                format!("{bg}{ch}{RESET}")
+                (ch, Style::new(FG_DARK, bg).bold())
             } else {
-                match rel {
+                let style = match rel {
                     ByteRelation::Equal => {
-                        if is_printable_ascii(b) {
-                            format!("{FG_PRIMARY}{ch}{RESET}")
+                        let fg = if is_printable_ascii(b) {
+                            FG_PRIMARY
                         } else {
-                            format!("{FG_DIM}.{RESET}")
-                        }
+                            FG_DIM
+                        };
+                        Style::new(fg, row_bg)
                     }
                     ByteRelation::Modified => {
                         if is_left_side {
-                            format!("{BG_LEFT_TINT}{FG_LEFT}{BOLD}{ch}{RESET}")
+                            Style::new(FG_LEFT, BG_LEFT_TINT).bold()
                         } else {
-                            format!("{BG_RIGHT_TINT}{FG_GREEN}{BOLD}{ch}{RESET}")
+                            Style::new(FG_GREEN, BG_RIGHT_TINT).bold()
                         }
                     }
-                    ByteRelation::Added => format!("{BG_RIGHT_TINT}{FG_GREEN}{BOLD}{ch}{RESET}"),
-                    ByteRelation::Deleted => format!("{BG_LEFT_TINT}{FG_LEFT}{BOLD}{ch}{RESET}"),
-                }
+                    ByteRelation::Added => Style::new(FG_GREEN, BG_RIGHT_TINT).bold(),
+                    ByteRelation::Deleted => Style::new(FG_LEFT, BG_LEFT_TINT).bold(),
+                };
+                (ch, style)
             }
         }
     }
 }
 
-fn render_progress_bar(pct: f64, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let filled = ((pct / 100.0) * width as f64).round() as usize;
-    let filled = filled.min(width);
-    let empty = width - filled;
-    format!(
-        "{FG_RIGHT}{}{FG_DIM}{}{RESET}",
-        "█".repeat(filled),
-        "░".repeat(empty)
-    )
-}
+fn paint_summary_card(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+    let diff = viewer.diff();
+    let active_hunk = viewer.active_hunk_index().map(|i| &diff.hunks[i]);
+    let delta_str = format_size_delta(diff.size_delta);
+    let hunks_label = format!("HUNKS ({})", diff.hunks.len());
 
-fn format_hex_header_row(layout: &Layout) -> String {
-    let lead = " ".repeat(layout.pad);
-    let off_pad = " ".repeat(layout.offset_digits);
-    let sep = " ".repeat(layout.asc_sep);
-    if layout.stride == 16 {
-        format!(
-            "{FG_MUTED}{lead}{off_pad} 00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F{sep}ASCII{lead}{RESET}"
-        )
+    let title_left = [
+        Span::bold("SIMILARITY", FG_SKY),
+        Span::new(" & ", FG_MUTED),
+        Span::bold(&hunks_label, FG_VIOLET),
+    ];
+
+    let hunk_badge;
+    let title_right_ident;
+    let title_right_active;
+    let title_right_delta;
+    let title_right: &[Span<'_>] = if diff.hunks.is_empty() {
+        title_right_ident = [
+            Span::new("Identical", FG_GREEN),
+            Span::new(" · ", FG_MUTED),
+            Span::new(&delta_str, FG_MOD),
+        ];
+        &title_right_ident
+    } else if let Some(h) = active_hunk {
+        hunk_badge = format!("#{} {}", h.id, hunk_tag(h.kind));
+        title_right_active = [
+            Span::new(&hunk_badge, hunk_color(h.kind)),
+            Span::new(" · ", FG_MUTED),
+            Span::new(&delta_str, FG_MOD),
+        ];
+        &title_right_active
     } else {
-        format!("{FG_MUTED}{lead}{off_pad} 00 01 02 03 04 05 06 07{sep}ASCII{lead}{RESET}")
+        title_right_delta = [Span::new(&delta_str, FG_MOD)];
+        &title_right_delta
+    };
+
+    canvas.draw_box(
+        layout.summary,
+        &BoxSpec {
+            title_left: &title_left,
+            title_right,
+            bottom_left: &[],
+            bottom_right: &[],
+            border_fg: FG_BORDER_ACCENT,
+            surface_bg: BG_SURFACE,
+            scrollbar: None,
+        },
+    );
+
+    let inner = layout.summary.inner();
+    if inner.is_empty() {
+        return;
     }
+
+    let sep = if layout.wide_summary_sep { "  " } else { " " };
+    let pct_str = format!(" {:.1}%", diff.identical_pct);
+    let changed_str = format!("{}B Δ", diff.total_changed_bytes);
+    let mod_str = format!("MOD:{}", diff.counts.modified);
+    let str_str = format!("STR:{}", diff.counts.string);
+    let add_str = format!("ADD:{}", diff.counts.added);
+    let del_str = format!("DEL:{}", diff.counts.deleted);
+
+    let left_spans = [Span::bold(&pct_str, FG_SKY)];
+    let right_spans = [
+        Span::new(&changed_str, FG_MOD),
+        Span::new(sep, FG_PRIMARY),
+        Span::new("│", FG_BORDER),
+        Span::new(sep, FG_PRIMARY),
+        Span::new(&mod_str, FG_MOD),
+        Span::new(sep, FG_PRIMARY),
+        Span::new(&str_str, FG_SKY),
+        Span::new(sep, FG_PRIMARY),
+        Span::new(&add_str, FG_GREEN),
+        Span::new(sep, FG_PRIMARY),
+        Span::new(&del_str, FG_LEFT),
+        Span::new(" ", FG_PRIMARY),
+    ];
+
+    let fixed_w = spans_width(&left_spans) + spans_width(&right_spans);
+    let bar_w = inner.w.saturating_sub(fixed_w + 2);
+    let y = inner.y;
+    let surface_style = Style::new(FG_PRIMARY, BG_SURFACE);
+
+    let mut x = canvas.put_spans(inner.x, y, inner.right(), &left_spans, BG_SURFACE);
+    x = canvas.put_str(x, y, inner.right(), " ", surface_style);
+
+    if bar_w > 0 {
+        let filled = ((diff.identical_pct / 100.0) * bar_w as f64).round() as usize;
+        let filled = filled.min(bar_w);
+        let filled_style = Style::new(FG_RIGHT, BG_SURFACE);
+        let empty_style = Style::new(FG_DIM, BG_SURFACE);
+        for i in 0..bar_w {
+            if x >= inner.right() {
+                break;
+            }
+            let (ch, style) = if i < filled {
+                ('█', filled_style)
+            } else {
+                ('░', empty_style)
+            };
+            canvas.set(x, y, ch, style);
+            x += 1;
+        }
+        x = canvas.put_str(x, y, inner.right(), " ", surface_style);
+    }
+
+    canvas.put_spans(x, y, inner.right(), &right_spans, BG_SURFACE);
 }
 
-fn format_compact_hex_line(viewer: &Viewer, layout: &Layout, base: usize, is_left: bool) -> String {
+fn paint_hex_header(canvas: &mut Canvas, inner: Rect, layout: &Layout) {
+    if inner.is_empty() {
+        return;
+    }
+    let y = inner.y;
+    let style = Style::new(FG_MUTED, BG_SURFACE);
+    let cols = if layout.stride == 16 {
+        " 00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"
+    } else {
+        " 00 01 02 03 04 05 06 07"
+    };
+    let mut x = inner.x + layout.pad + layout.offset_digits;
+    x = canvas.put_str(x, y, inner.right(), cols, style);
+    x += layout.asc_sep;
+    canvas.put_str(x, y, inner.right(), "ASCII", style);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_hex_row(
+    canvas: &mut Canvas,
+    inner: Rect,
+    y: usize,
+    viewer: &Viewer,
+    layout: &Layout,
+    base: usize,
+    is_left: bool,
+    row_diff: bool,
+    cursor_in_row: bool,
+) {
     let diff = viewer.diff();
     let cursor = viewer.cursor();
     let bytes = if is_left {
@@ -368,194 +333,83 @@ fn format_compact_hex_line(viewer: &Viewer, layout: &Layout, base: usize, is_lef
         &diff.right.bytes
     };
 
-    let mut hex = String::new();
-    let mut asc = String::new();
+    let row_bg = if cursor_in_row {
+        BG_ELEVATED
+    } else {
+        BG_SURFACE
+    };
+    if cursor_in_row {
+        canvas.fill_rect(
+            Rect::new(inner.x, y, inner.w, 1),
+            Style::new(FG_PRIMARY, BG_ELEVATED),
+        );
+    }
+
+    let off_str = format_offset(base, layout.offset_digits);
+    let off_style = if cursor_in_row {
+        Style::new(FG_SKY, row_bg).bold()
+    } else if row_diff {
+        Style::new(FG_MOD, row_bg)
+    } else {
+        Style::new(FG_MUTED, row_bg)
+    };
+
+    let limit = inner.right();
+    let mut x = canvas.put_str(inner.x + layout.pad, y, limit, &off_str, off_style);
+    x += 1;
+
     for i in 0..layout.stride {
         if i == 8 && layout.stride == 16 {
-            hex.push(' ');
+            x += 1;
         }
         if i > 0 {
-            hex.push(' ');
+            x += 1;
         }
         let off = base + i;
         let rel = diff.relation_at(off);
         let is_cur = off == cursor;
-        let b = bytes.get(off).copied();
-        hex.push_str(&format_hex_byte(b, rel, is_cur, is_left));
-        asc.push_str(&format_ascii_byte(b, rel, is_cur, is_left));
+        let byte = bytes.get(off).copied();
+        let style = hex_byte_style(byte, rel, is_cur, is_left, row_bg);
+        let (hi, lo) = match byte {
+            Some(b) => (
+                HEX_DIGITS[(b >> 4) as usize] as char,
+                HEX_DIGITS[(b & 0x0F) as usize] as char,
+            ),
+            None if is_cur => ('-', '-'),
+            None => (' ', ' '),
+        };
+        if x < limit {
+            canvas.set(x, y, hi, style);
+        }
+        if x + 1 < limit {
+            canvas.set(x + 1, y, lo, style);
+        }
+        x += 2;
     }
 
-    let cursor_in_row = cursor >= base && cursor < base + layout.stride;
-    let row_diff = diff.row_has_diff(base, layout.stride);
-    let off_str = format_offset(base, layout.offset_digits);
-    let off_styled = if cursor_in_row {
-        format!("{FG_SKY}{BOLD}{off_str}{RESET}")
-    } else if row_diff {
-        format!("{FG_MOD}{off_str}{RESET}")
-    } else {
-        format!("{FG_MUTED}{off_str}{RESET}")
-    };
+    x += layout.asc_sep;
 
-    let lead = " ".repeat(layout.pad);
-    let sep = " ".repeat(layout.asc_sep);
-    let row_bg = if cursor_in_row { BG_ELEVATED } else { "" };
-    format!("{row_bg}{lead}{off_styled}{row_bg} {hex}{row_bg}{sep}{asc}{row_bg}{lead}")
+    for i in 0..layout.stride {
+        if x >= limit {
+            break;
+        }
+        let off = base + i;
+        let rel = diff.relation_at(off);
+        let is_cur = off == cursor;
+        let byte = bytes.get(off).copied();
+        let (ch, style) = ascii_byte_style(byte, rel, is_cur, is_left, row_bg);
+        canvas.set(x, y, ch, style);
+        x += 1;
+    }
 }
 
-fn render_summary_card(viewer: &Viewer, layout: &Layout) -> Vec<String> {
-    let diff = viewer.diff();
-    let active_hunk = viewer.active_hunk_index().map(|i| &diff.hunks[i]);
-    let delta_str = format_size_delta(diff.size_delta);
-    let title_right = if diff.hunks.is_empty() {
-        format!("{FG_GREEN}Identical{RESET} {FG_MUTED}·{RESET} {FG_MOD}{delta_str}{RESET}")
-    } else if let Some(h) = active_hunk {
-        format!(
-            "{}#{} {}{RESET} {FG_MUTED}·{RESET} {FG_MOD}{delta_str}{RESET}",
-            hunk_color(h.kind),
-            h.id,
-            hunk_tag(h.kind)
-        )
-    } else {
-        format!("{FG_MOD}{delta_str}{RESET}")
-    };
-
-    let inner_w = layout.width.saturating_sub(2);
-    let sep = if layout.width >= 96 { "  " } else { " " };
-    let left_part = format!(" {FG_SKY}{BOLD}{:.1}%{RESET}", diff.identical_pct);
-    let right_part = format!(
-        "{FG_MOD}{}B Δ{RESET}{sep}{FG_BORDER}│{RESET}{sep}{FG_MOD}MOD:{}{RESET}{sep}{FG_SKY}STR:{}{RESET}{sep}{FG_GREEN}ADD:{}{RESET}{sep}{FG_LEFT}DEL:{}{RESET} ",
-        diff.total_changed_bytes,
-        diff.counts.modified,
-        diff.counts.string,
-        diff.counts.added,
-        diff.counts.deleted
-    );
-    let fixed_w = visible_len(&left_part) + visible_len(&right_part);
-    let bar_w = inner_w.saturating_sub(fixed_w + 2);
-    let summary_line = if bar_w > 0 {
-        format!(
-            "{left_part} {} {right_part}",
-            render_progress_bar(diff.identical_pct, bar_w)
-        )
-    } else {
-        format!("{left_part} {right_part}")
-    };
-
-    render_box(
-        &format!(
-            "{FG_SKY}{BOLD}SIMILARITY{RESET} {FG_MUTED}&{RESET} {FG_VIOLET}{BOLD}HUNKS ({}){RESET}",
-            diff.hunks.len()
-        ),
-        &title_right,
-        "",
-        "",
-        FG_BORDER_ACCENT,
-        BG_SURFACE,
-        &[summary_line],
-        layout.width,
-        layout.kpi_h,
-        None,
-    )
-}
-
-fn render_dual_panes(viewer: &Viewer, layout: &Layout) -> Vec<String> {
+fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let diff = viewer.diff();
     let cursor = viewer.cursor();
     let scroll_row = viewer.scroll_row();
     let max_len = diff.max_len();
-    let lead = " ".repeat(layout.pad);
 
-    let mut left_content = Vec::with_capacity(layout.body_rows + 1);
-    let mut right_content = Vec::with_capacity(layout.body_rows + 1);
-    let mut gutter_col = Vec::with_capacity(layout.main_h);
-
-    left_content.push(format_hex_header_row(layout));
-    right_content.push(format_hex_header_row(layout));
-
-    let gutter_cell = |sym: &str| -> String {
-        if layout.gutter_w >= 3 {
-            format!(" {sym} ")
-        } else {
-            sym.to_string()
-        }
-    };
-
-    gutter_col.push(fit_line_bg(" ", layout.gutter_w, BG_CANVAS));
-    gutter_col.push(fit_line_bg(
-        &gutter_cell(&format!("{FG_MUTED}│{RESET}")),
-        layout.gutter_w,
-        BG_CANVAS,
-    ));
-
-    for r in 0..layout.body_rows {
-        let row_idx = scroll_row + r;
-        if max_len == 0 {
-            if r == 0 {
-                left_content.push(format!("{lead}{FG_DIM}<empty>{RESET}"));
-                right_content.push(format!("{lead}{FG_DIM}<empty>{RESET}"));
-            } else {
-                left_content.push(format!("{lead}{FG_DIM}~{RESET}"));
-                right_content.push(format!("{lead}{FG_DIM}~{RESET}"));
-            }
-            gutter_col.push(fit_line_bg(
-                &gutter_cell(&format!("{FG_DIM}·{RESET}")),
-                layout.gutter_w,
-                BG_CANVAS,
-            ));
-            continue;
-        }
-        if row_idx >= layout.total_rows {
-            left_content.push(format!("{lead}{FG_DIM}~{RESET}"));
-            right_content.push(format!("{lead}{FG_DIM}~{RESET}"));
-            gutter_col.push(fit_line_bg(
-                &gutter_cell(&format!("{FG_DIM}·{RESET}")),
-                layout.gutter_w,
-                BG_CANVAS,
-            ));
-            continue;
-        }
-
-        let base = row_idx * layout.stride;
-        let row_diff = diff.row_has_diff(base, layout.stride);
-        let cursor_in_row = cursor >= base && cursor < base + layout.stride;
-
-        if base < diff.left.bytes.len() {
-            left_content.push(format_compact_hex_line(viewer, layout, base, true));
-        } else if r == 0 && diff.left.bytes.is_empty() {
-            left_content.push(format!("{lead}{FG_DIM}<empty>{RESET}"));
-        } else {
-            left_content.push(format!("{lead}{FG_DIM}<EOF>{RESET}"));
-        }
-
-        if base < diff.right.bytes.len() {
-            right_content.push(format_compact_hex_line(viewer, layout, base, false));
-        } else if r == 0 && diff.right.bytes.is_empty() {
-            right_content.push(format!("{lead}{FG_DIM}<empty>{RESET}"));
-        } else {
-            right_content.push(format!("{lead}{FG_DIM}<EOF>{RESET}"));
-        }
-
-        let g_sym = if cursor_in_row && row_diff {
-            format!("{FG_MOD}{BOLD}≠{RESET}")
-        } else if cursor_in_row {
-            format!("{FG_SKY}{BOLD}▶{RESET}")
-        } else if row_diff {
-            format!("{FG_MOD}≠{RESET}")
-        } else {
-            format!("{FG_DIM}·{RESET}")
-        };
-        gutter_col.push(fit_line_bg(
-            &gutter_cell(&g_sym),
-            layout.gutter_w,
-            BG_CANVAS,
-        ));
-    }
-
-    while gutter_col.len() < layout.main_h {
-        gutter_col.push(fit_line_bg(" ", layout.gutter_w, BG_CANVAS));
-    }
-
-    let inner_w = layout.pane_w.saturating_sub(2);
+    let inner_w = layout.left_pane.w.saturating_sub(2);
     let left_size_str = format!("{}B", diff.left.bytes.len());
     let right_size_str = format!("{}B", diff.right.bytes.len());
     let left_name_max = inner_w
@@ -565,6 +419,14 @@ fn render_dual_panes(viewer: &Viewer, layout: &Layout) -> Vec<String> {
         .saturating_sub("RIGHT · ".len() + right_size_str.len() + 7)
         .max(6);
 
+    let left_title = format!("LEFT · {}", truncate_plain(&diff.left.name, left_name_max));
+    let right_title = format!(
+        "RIGHT · {}",
+        truncate_plain(&diff.right.name, right_name_max)
+    );
+    let left_footer = format!("H={:.2} · #{:08X}", diff.left.entropy, diff.left.hash);
+    let right_footer = format!("H={:.2} · #{:08X}", diff.right.entropy, diff.right.hash);
+    let stride_label = format!("{}B/row", layout.stride);
     let cur_row_label = if layout.total_rows == 0 {
         "row 0/0".to_string()
     } else {
@@ -572,70 +434,198 @@ fn render_dual_panes(viewer: &Viewer, layout: &Layout) -> Vec<String> {
     };
 
     let sb = Some((layout.total_rows, layout.body_rows, scroll_row));
-    let left_box = render_box(
-        &format!(
-            "{FG_LEFT}{BOLD}LEFT · {}{RESET}",
-            truncate_plain(&diff.left.name, left_name_max)
-        ),
-        &format!("{FG_MUTED}{left_size_str}{RESET}"),
-        &format!(
-            "{FG_MUTED}H={:.2} · #{:08X}{RESET}",
-            diff.left.entropy, diff.left.hash
-        ),
-        &format!("{FG_MUTED}{}B/row{RESET}", layout.stride),
-        FG_BORDER_ROSE,
-        BG_SURFACE,
-        &left_content,
-        layout.pane_w,
-        layout.main_h,
-        sb,
-    );
-    let right_box = render_box(
-        &format!(
-            "{FG_RIGHT}{BOLD}RIGHT · {}{RESET}",
-            truncate_plain(&diff.right.name, right_name_max)
-        ),
-        &format!("{FG_MUTED}{right_size_str}{RESET}"),
-        &format!(
-            "{FG_MUTED}H={:.2} · #{:08X}{RESET}",
-            diff.right.entropy, diff.right.hash
-        ),
-        &format!("{FG_MUTED}{cur_row_label}{RESET}"),
-        FG_BORDER_EMERALD,
-        BG_SURFACE,
-        &right_content,
-        layout.pane_w,
-        layout.main_h,
-        sb,
+
+    canvas.draw_box(
+        layout.left_pane,
+        &BoxSpec {
+            title_left: &[Span::bold(&left_title, FG_LEFT)],
+            title_right: &[Span::new(&left_size_str, FG_MUTED)],
+            bottom_left: &[Span::new(&left_footer, FG_MUTED)],
+            bottom_right: &[Span::new(&stride_label, FG_MUTED)],
+            border_fg: FG_BORDER_ROSE,
+            surface_bg: BG_SURFACE,
+            scrollbar: sb,
+        },
     );
 
-    let paired = hstack(
-        &[left_box, gutter_col, right_box],
-        &[layout.pane_w, layout.gutter_w, layout.pane_w],
-        layout.main_h,
-        0,
-        BG_CANVAS,
+    canvas.draw_box(
+        layout.right_pane,
+        &BoxSpec {
+            title_left: &[Span::bold(&right_title, FG_RIGHT)],
+            title_right: &[Span::new(&right_size_str, FG_MUTED)],
+            bottom_left: &[Span::new(&right_footer, FG_MUTED)],
+            bottom_right: &[Span::new(&cur_row_label, FG_MUTED)],
+            border_fg: FG_BORDER_EMERALD,
+            surface_bg: BG_SURFACE,
+            scrollbar: sb,
+        },
     );
-    paired
-        .into_iter()
-        .map(|row| pad_center_bg(&row, layout.width, BG_CANVAS))
-        .collect()
+
+    let gutter_x = layout.gutter.x + usize::from(layout.wide_gutter);
+    if !layout.gutter.is_empty() && layout.gutter.h >= 2 {
+        canvas.set(
+            gutter_x,
+            layout.gutter.y + 1,
+            '│',
+            Style::new(FG_MUTED, BG_CANVAS),
+        );
+    }
+
+    let left_inner = layout.left_pane.inner();
+    let right_inner = layout.right_pane.inner();
+
+    paint_hex_header(canvas, left_inner, layout);
+    paint_hex_header(canvas, right_inner, layout);
+
+    let dim_surface = Style::new(FG_DIM, BG_SURFACE);
+    let dim_gutter = Style::new(FG_DIM, BG_CANVAS);
+
+    for r in 0..layout.body_rows {
+        let row_idx = scroll_row + r;
+        let y = layout.gutter.y + 2 + r;
+
+        if max_len == 0 {
+            let label = if r == 0 { "<empty>" } else { "~" };
+            if !left_inner.is_empty() {
+                canvas.put_str(
+                    left_inner.x + layout.pad,
+                    y,
+                    left_inner.right(),
+                    label,
+                    dim_surface,
+                );
+            }
+            if !right_inner.is_empty() {
+                canvas.put_str(
+                    right_inner.x + layout.pad,
+                    y,
+                    right_inner.right(),
+                    label,
+                    dim_surface,
+                );
+            }
+            if !layout.gutter.is_empty() {
+                canvas.set(gutter_x, y, '·', dim_gutter);
+            }
+            continue;
+        }
+
+        if row_idx >= layout.total_rows {
+            if !left_inner.is_empty() {
+                canvas.put_str(
+                    left_inner.x + layout.pad,
+                    y,
+                    left_inner.right(),
+                    "~",
+                    dim_surface,
+                );
+            }
+            if !right_inner.is_empty() {
+                canvas.put_str(
+                    right_inner.x + layout.pad,
+                    y,
+                    right_inner.right(),
+                    "~",
+                    dim_surface,
+                );
+            }
+            if !layout.gutter.is_empty() {
+                canvas.set(gutter_x, y, '·', dim_gutter);
+            }
+            continue;
+        }
+
+        let base = row_idx * layout.stride;
+        let row_diff = diff.row_has_diff(base, layout.stride);
+        let cursor_in_row = cursor >= base && cursor < base + layout.stride;
+
+        if !left_inner.is_empty() {
+            if base < diff.left.bytes.len() {
+                paint_hex_row(
+                    canvas,
+                    left_inner,
+                    y,
+                    viewer,
+                    layout,
+                    base,
+                    true,
+                    row_diff,
+                    cursor_in_row,
+                );
+            } else {
+                let placeholder = if r == 0 && diff.left.bytes.is_empty() {
+                    "<empty>"
+                } else {
+                    "<EOF>"
+                };
+                canvas.put_str(
+                    left_inner.x + layout.pad,
+                    y,
+                    left_inner.right(),
+                    placeholder,
+                    dim_surface,
+                );
+            }
+        }
+
+        if !right_inner.is_empty() {
+            if base < diff.right.bytes.len() {
+                paint_hex_row(
+                    canvas,
+                    right_inner,
+                    y,
+                    viewer,
+                    layout,
+                    base,
+                    false,
+                    row_diff,
+                    cursor_in_row,
+                );
+            } else {
+                let placeholder = if r == 0 && diff.right.bytes.is_empty() {
+                    "<empty>"
+                } else {
+                    "<EOF>"
+                };
+                canvas.put_str(
+                    right_inner.x + layout.pad,
+                    y,
+                    right_inner.right(),
+                    placeholder,
+                    dim_surface,
+                );
+            }
+        }
+
+        if !layout.gutter.is_empty() {
+            let (g_ch, g_style) = if cursor_in_row && row_diff {
+                ('≠', Style::new(FG_MOD, BG_CANVAS).bold())
+            } else if cursor_in_row {
+                ('▶', Style::new(FG_SKY, BG_CANVAS).bold())
+            } else if row_diff {
+                ('≠', Style::new(FG_MOD, BG_CANVAS))
+            } else {
+                ('·', dim_gutter)
+            };
+            canvas.set(gutter_x, y, g_ch, g_style);
+        }
+    }
 }
 
-fn render_inspector_card(viewer: &Viewer, layout: &Layout) -> Vec<String> {
+fn paint_inspector_card(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let diff = viewer.diff();
     let max_len = diff.max_len();
     let insp = diff.inspect(viewer.cursor());
 
     let l_txt = insp.left.map_or("--".to_string(), |b| {
-        if layout.width >= 134 {
+        if layout.wide_inspector_bits {
             format!("0x{b:02X} ({b:08b} '{}')", ascii_char(b))
         } else {
             format!("0x{b:02X} '{}'", ascii_char(b))
         }
     });
     let r_txt = insp.right.map_or("--".to_string(), |b| {
-        if layout.width >= 134 {
+        if layout.wide_inspector_bits {
             format!("0x{b:02X} ({b:08b} '{}')", ascii_char(b))
         } else {
             format!("0x{b:02X} '{}'", ascii_char(b))
@@ -666,45 +656,111 @@ fn render_inspector_card(viewer: &Viewer, layout: &Layout) -> Vec<String> {
             .unwrap_or_else(|| "Equal region".to_string())
     };
 
+    canvas.draw_box(
+        layout.inspector,
+        &BoxSpec {
+            title_left: &[Span::bold("CURSOR INSPECTOR", FG_SKY)],
+            title_right: &[Span::new(&hunk_info, FG_VIOLET)],
+            bottom_left: &[],
+            bottom_right: &[],
+            border_fg: FG_BORDER_ACCENT,
+            surface_bg: BG_SURFACE,
+            scrollbar: None,
+        },
+    );
+
+    let inner = layout.inspector.inner();
+    if inner.is_empty() {
+        return;
+    }
+
+    if max_len == 0 {
+        canvas.put_str(
+            inner.x,
+            inner.y,
+            inner.right(),
+            " Both files are empty (0 bytes)",
+            Style::new(FG_DIM, BG_SURFACE),
+        );
+        return;
+    }
+
     let off = insp.offset;
-    let off_hex = format_offset(off, layout.offset_digits);
-    let insp_line = if max_len == 0 {
-        format!(" {FG_DIM}Both files are empty (0 bytes){RESET}")
-    } else if layout.width >= 104 {
-        format!(
-            " {FG_SKY}{BOLD}@0x{off_hex}{RESET} {FG_MUTED}({off}){RESET} {FG_BORDER}│{RESET} {FG_LEFT}L:{l_txt}{RESET} {FG_MOD}→{RESET} {FG_RIGHT}R:{r_txt}{RESET} {FG_BORDER}│{RESET} {FG_MOD}{xor_txt}{RESET} {FG_BORDER}│{RESET} {FG_MUTED}{u16_info} · {u32_info}{RESET}"
-        )
+    let off_label = format!(" @0x{}", format_offset(off, layout.offset_digits));
+    let dec_label = format!(" ({off})");
+    let left_label = format!("L:{l_txt}");
+    let right_label = format!("R:{r_txt}");
+    let int_label = if layout.show_inspector_u32 {
+        format!("{u16_info} · {u32_info}")
     } else {
-        format!(
-            " {FG_SKY}{BOLD}@0x{off_hex}{RESET} {FG_BORDER}│{RESET} {FG_LEFT}L:{l_txt}{RESET} {FG_MOD}→{RESET} {FG_RIGHT}R:{r_txt}{RESET} {FG_BORDER}│{RESET} {FG_MOD}{xor_txt}{RESET} {FG_BORDER}│{RESET} {FG_MUTED}{u16_info}{RESET}"
-        )
+        u16_info
     };
 
-    render_box(
-        &format!("{FG_SKY}{BOLD}CURSOR INSPECTOR{RESET}"),
-        &format!("{FG_VIOLET}{hunk_info}{RESET}"),
-        "",
-        "",
-        FG_BORDER_ACCENT,
-        BG_SURFACE,
-        &[insp_line],
-        layout.width,
-        layout.insp_h,
-        None,
-    )
+    if layout.show_inspector_u32 {
+        let spans = [
+            Span::bold(&off_label, FG_SKY),
+            Span::new(&dec_label, FG_MUTED),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("│", FG_BORDER),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&left_label, FG_LEFT),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("→", FG_MOD),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&right_label, FG_RIGHT),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("│", FG_BORDER),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&xor_txt, FG_MOD),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("│", FG_BORDER),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&int_label, FG_MUTED),
+        ];
+        canvas.put_spans(inner.x, inner.y, inner.right(), &spans, BG_SURFACE);
+    } else {
+        let spans = [
+            Span::bold(&off_label, FG_SKY),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("│", FG_BORDER),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&left_label, FG_LEFT),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("→", FG_MOD),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&right_label, FG_RIGHT),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("│", FG_BORDER),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&xor_txt, FG_MOD),
+            Span::new(" ", FG_PRIMARY),
+            Span::new("│", FG_BORDER),
+            Span::new(" ", FG_PRIMARY),
+            Span::new(&int_label, FG_MUTED),
+        ];
+        canvas.put_spans(inner.x, inner.y, inner.right(), &spans, BG_SURFACE);
+    }
 }
 
-fn render_status_bar(width: usize) -> String {
-    let badge = format!("{BG_BRAND_PILL} ◆ bindelta {RESET}");
-    let full_hint =
-        format!("{FG_MUTED}  ↑/↓ row · ←/→ byte · PgUp/Dn · g/G · n/p hunk · q quit{RESET}");
-    let compact_hint = format!("{FG_MUTED}  ↑↓ row · ←→ byte · n/p hunk · q quit{RESET}");
-    let combined = if visible_len(&badge) + visible_len(&full_hint) <= width {
-        format!("{badge}{full_hint}")
-    } else if visible_len(&badge) + visible_len(&compact_hint) <= width {
-        format!("{badge}{compact_hint}")
+fn paint_status_bar(canvas: &mut Canvas, layout: &Layout) {
+    let badge = Span::bold(" ◆ bindelta ", FG_WHITE).with_bg(BG_BRAND_PILL);
+    let full_hint = Span::new(
+        "  ↑/↓ row · ←/→ byte · PgUp/Dn · g/G · n/p hunk · q quit",
+        FG_MUTED,
+    );
+    let compact_hint = Span::new("  ↑↓ row · ←→ byte · n/p hunk · q quit", FG_MUTED);
+
+    let full = [badge, full_hint];
+    let compact = [badge, compact_hint];
+    let minimal = [badge];
+
+    let chosen: &[Span<'_>] = if spans_width(&full) <= layout.status.w {
+        &full
+    } else if spans_width(&compact) <= layout.status.w {
+        &compact
     } else {
-        badge
+        &minimal
     };
-    pad_center_bg(&combined, width, BG_STATUS_BAR)
+
+    canvas.put_spans_centered(layout.status, chosen, BG_STATUS_BAR);
 }

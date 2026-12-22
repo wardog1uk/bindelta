@@ -1,4 +1,4 @@
-mod ansi;
+mod canvas;
 mod layout;
 mod render;
 mod screen;
@@ -212,7 +212,8 @@ impl FrameDiffer {
 mod tests {
     use super::*;
     use crate::diff::FileData;
-    use crate::viewer::ansi::strip_ansi;
+    use crate::viewer::canvas::test_ansi::{parse_ansi_cells, strip_ansi};
+    use crate::viewer::canvas::{BG_CURSOR_DIFF, BG_ELEVATED, BG_LEFT_TINT, BG_SURFACE};
 
     fn sample_report() -> DiffReport {
         let left = vec![0x41u8; 256];
@@ -460,5 +461,123 @@ mod tests {
         let zero = Viewer::new(sample_report(), 0, 0);
         assert!(zero.render_frame().is_empty());
         assert!(FrameDiffer::new().render_patch(&zero).is_none());
+    }
+
+    #[test]
+    fn cursor_row_preserves_elevated_bg_while_keeping_diff_and_cursor_tints() {
+        let mut left = vec![0x41u8; 64];
+        let mut right = left.clone();
+        left[2] = 0x11;
+        right[2] = 0x22; // first hunk -> cursor starts at offset 2
+        left[5] = 0x33;
+        right[5] = 0x44; // second diff byte on the same cursor row
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let viewer = Viewer::new(report, 120, 24);
+        let frame = viewer.render_frame();
+        let lines: Vec<&str> = frame.split('\n').collect();
+
+        // Cursor row (offset 0000) and non-cursor row (offset 0008 or 0010).
+        let cursor_line = lines
+            .iter()
+            .find(|l| strip_ansi(l).contains("0000 "))
+            .expect("cursor hex row");
+        let plain_cursor = strip_ansi(cursor_line);
+        let cells = parse_ansi_cells(cursor_line);
+
+        let offset_byte = plain_cursor.find("0000 ").expect("left offset column");
+        let offset_col = plain_cursor[..offset_byte].chars().count();
+        // Offset digits on cursor row sit on BG_ELEVATED.
+        assert_eq!(cells[offset_col].bg, Some(BG_ELEVATED));
+        // Byte 0 ("41", equal) on cursor row sits on BG_ELEVATED (not clobbered back to BG_SURFACE).
+        let byte0_col = offset_col + 5;
+        assert_eq!(cells[byte0_col].ch, '4');
+        assert_eq!(cells[byte0_col].bg, Some(BG_ELEVATED));
+        // Byte 2 ("11", active cursor on a diff) keeps BG_CURSOR_DIFF.
+        let byte2_col = byte0_col + 6;
+        assert_eq!(cells[byte2_col].ch, '1');
+        assert_eq!(cells[byte2_col].bg, Some(BG_CURSOR_DIFF));
+        // Byte 3 ("41", equal byte *after* cursor) still has BG_ELEVATED!
+        let byte3_col = byte0_col + 9;
+        assert_eq!(cells[byte3_col].ch, '4');
+        assert_eq!(cells[byte3_col].bg, Some(BG_ELEVATED));
+        // Byte 5 ("33", non-cursor diff on same row) keeps BG_LEFT_TINT.
+        let byte5_col = byte0_col + 15;
+        assert_eq!(cells[byte5_col].ch, '3');
+        assert_eq!(cells[byte5_col].bg, Some(BG_LEFT_TINT));
+
+        // Next hex row (non-cursor) uses BG_SURFACE on equal bytes.
+        let next_line = lines
+            .iter()
+            .find(|l| {
+                let p = strip_ansi(l);
+                p.contains("0008 ") || p.contains("0010 ")
+            })
+            .expect("second hex row");
+        let plain_next = strip_ansi(next_line);
+        let next_cells = parse_ansi_cells(next_line);
+        let next_off_byte = plain_next
+            .find("0008 ")
+            .or_else(|| plain_next.find("0010 "))
+            .expect("second row offset");
+        let next_off_col = plain_next[..next_off_byte].chars().count();
+        assert_eq!(next_cells[next_off_col + 5].bg, Some(BG_SURFACE));
+    }
+
+    #[test]
+    fn control_characters_in_filenames_are_sanitized_and_emit_minimal_resets() {
+        let report = DiffReport::compute(
+            FileData::from_bytes("evil\x1b[31m\n\r\tleft.bin", vec![0x41; 32]),
+            FileData::from_bytes("clean\x07\x7fright.bin", vec![0x42; 32]),
+        );
+        let viewer = Viewer::new(report, 120, 24);
+        let frame = viewer.render_frame();
+        let lines: Vec<&str> = frame.split('\n').collect();
+        assert_eq!(lines.len(), 24);
+
+        for (idx, line) in lines.iter().enumerate() {
+            let plain = strip_ansi(line);
+            assert_eq!(
+                plain.chars().count(),
+                120,
+                "width mismatch on line {idx}: {plain:?}"
+            );
+            assert!(
+                !plain.chars().any(char::is_control),
+                "unsanitized control char on line {idx}: {plain:?}"
+            );
+            // Single-pass SGR delta emitter terminates each row with exactly one RESET.
+            assert_eq!(
+                line.matches("\x1b[0m").count(),
+                1,
+                "expected single trailing RESET on line {idx}"
+            );
+            assert!(line.ends_with("\x1b[0m"));
+        }
+
+        let header = strip_ansi(lines[3]);
+        assert!(header.contains("evil?[31m???left.bin"));
+        assert!(header.contains("clean??right.bin"));
+    }
+
+    #[test]
+    fn ultra_small_viewports_never_panic_and_match_exact_dimensions() {
+        let report = sample_report();
+        for &(w, h) in &[(1, 1), (3, 1), (3, 3), (4, 2), (10, 4), (20, 8)] {
+            let viewer = Viewer::new(report.clone(), w, h);
+            let frame = viewer.render_frame();
+            let lines: Vec<&str> = frame.split('\n').collect();
+            assert_eq!(lines.len(), h, "height mismatch at {w}x{h}");
+            for (idx, line) in lines.iter().enumerate() {
+                assert_eq!(
+                    strip_ansi(line).chars().count(),
+                    w,
+                    "width mismatch on line {idx} at {w}x{h}"
+                );
+            }
+        }
     }
 }
