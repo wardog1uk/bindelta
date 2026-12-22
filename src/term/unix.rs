@@ -1,7 +1,7 @@
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 
-use super::{Key, Terminal, TerminalEvent, query_terminal_size};
+use super::{Key, OsEvent};
 
 mod sys {
     use std::ffi::{c_int, c_short, c_ushort};
@@ -301,16 +301,14 @@ pub(super) fn query_os_size() -> Option<(usize, usize)> {
     None
 }
 
-/// Unix **Terminal** adapter managing `stty` raw mode, `poll`/`SIGWINCH` wakeup, and VT input decoding.
-pub(super) struct OsTerminal {
+/// Unix input primitive managing `stty` raw mode, `poll`/`SIGWINCH` wakeup, and VT input decoding.
+pub(super) struct OsInput {
     saved_stty: Option<String>,
     _sigwinch: sys::SigwinchGuard,
     stdin: io::Stdin,
-    stdout: io::Stdout,
-    last_size: (usize, usize),
 }
 
-impl OsTerminal {
+impl OsInput {
     /// Switch stdin into raw mode (without emitting ANSI screen sequences).
     pub(super) fn open() -> io::Result<Self> {
         let saved = Command::new("stty")
@@ -335,21 +333,42 @@ impl OsTerminal {
             saved_stty: saved,
             _sigwinch: sigwinch,
             stdin: io::stdin(),
-            stdout: io::stdout(),
-            last_size: query_terminal_size(),
         })
     }
 
-    fn read_stdin_batch(&mut self, events: &mut Vec<TerminalEvent>) -> io::Result<()> {
+    pub(super) fn poll_events(&mut self, out: &mut Vec<OsEvent>) -> io::Result<()> {
+        out.clear();
+
+        loop {
+            match sys::wait_for_event(sys::POLL_TIMEOUT_MS)? {
+                sys::WaitEvent::Resized | sys::WaitEvent::Timeout => {
+                    out.push(OsEvent::CheckResize);
+                    return Ok(());
+                }
+                sys::WaitEvent::Eof => {
+                    out.push(OsEvent::Eof);
+                    return Ok(());
+                }
+                sys::WaitEvent::Input => {
+                    self.read_stdin_batch(out)?;
+                    if !out.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_stdin_batch(&mut self, out: &mut Vec<OsEvent>) -> io::Result<()> {
         let mut buf = [0u8; 64];
         loop {
             match self.stdin.read(&mut buf) {
                 Ok(0) => {
-                    events.push(TerminalEvent::Eof);
+                    out.push(OsEvent::Eof);
                     return Ok(());
                 }
                 Ok(n) => {
-                    decode_vt_batch(&buf[..n], events);
+                    decode_vt_batch(&buf[..n], out);
                     return Ok(());
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -359,7 +378,7 @@ impl OsTerminal {
     }
 }
 
-impl Drop for OsTerminal {
+impl Drop for OsInput {
     fn drop(&mut self) {
         if let Some(ref mode) = self.saved_stty {
             let _ = Command::new("stty")
@@ -375,52 +394,14 @@ impl Drop for OsTerminal {
     }
 }
 
-impl Terminal for OsTerminal {
-    fn size(&self) -> (usize, usize) {
-        query_terminal_size()
-    }
-
-    fn write_output(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.stdout.write_all(bytes)?;
-        self.stdout.flush()
-    }
-
-    fn read_events(&mut self, events: &mut Vec<TerminalEvent>) -> io::Result<()> {
-        events.clear();
-
-        loop {
-            match sys::wait_for_event(sys::POLL_TIMEOUT_MS)? {
-                sys::WaitEvent::Resized | sys::WaitEvent::Timeout => {
-                    let next = query_terminal_size();
-                    if next != self.last_size {
-                        self.last_size = next;
-                        events.push(TerminalEvent::Resize(next.0, next.1));
-                        return Ok(());
-                    }
-                }
-                sys::WaitEvent::Eof => {
-                    events.push(TerminalEvent::Eof);
-                    return Ok(());
-                }
-                sys::WaitEvent::Input => {
-                    self.read_stdin_batch(events)?;
-                    if !events.is_empty() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Decode all complete VT key sequences from a single raw stdin read buffer.
-fn decode_vt_batch(buf: &[u8], out: &mut Vec<TerminalEvent>) {
+fn decode_vt_batch(buf: &[u8], out: &mut Vec<OsEvent>) {
     let mut i = 0usize;
     while i < buf.len() {
         match buf[i] {
             0x1B => {
                 if i + 1 == buf.len() {
-                    out.push(TerminalEvent::Key(Key::Escape));
+                    out.push(OsEvent::Key(Key::Escape));
                     i += 1;
                 } else if buf[i + 1] == b'[' {
                     let mut end = i + 2;
@@ -432,20 +413,20 @@ fn decode_vt_batch(buf: &[u8], out: &mut Vec<TerminalEvent>) {
                         }
                     }
                     if let Some(key) = decode_csi(&buf[i..end]) {
-                        out.push(TerminalEvent::Key(key));
+                        out.push(OsEvent::Key(key));
                     }
                     i = end;
                 } else if buf[i + 1] == b'O' {
                     if i + 2 < buf.len() {
                         if let Some(key) = decode_ss3(buf[i + 2]) {
-                            out.push(TerminalEvent::Key(key));
+                            out.push(OsEvent::Key(key));
                         }
                         i += 3;
                     } else {
                         i += 2;
                     }
                 } else if buf[i + 1] == 0x1B {
-                    out.push(TerminalEvent::Key(Key::Escape));
+                    out.push(OsEvent::Key(Key::Escape));
                     i += 1;
                 } else {
                     // Alt-modified byte sequence: ignore without leaking the trailing byte.
@@ -453,23 +434,23 @@ fn decode_vt_batch(buf: &[u8], out: &mut Vec<TerminalEvent>) {
                 }
             }
             b'\t' => {
-                out.push(TerminalEvent::Key(Key::Tab));
+                out.push(OsEvent::Key(Key::Tab));
                 i += 1;
             }
             0x03 => {
-                out.push(TerminalEvent::Key(Key::Ctrl('c')));
+                out.push(OsEvent::Key(Key::Ctrl('c')));
                 i += 1;
             }
             0x04 => {
-                out.push(TerminalEvent::Key(Key::Ctrl('d')));
+                out.push(OsEvent::Key(Key::Ctrl('d')));
                 i += 1;
             }
             0x15 => {
-                out.push(TerminalEvent::Key(Key::Ctrl('u')));
+                out.push(OsEvent::Key(Key::Ctrl('u')));
                 i += 1;
             }
             b @ 0x20..=0x7E => {
-                out.push(TerminalEvent::Key(Key::Char(b as char)));
+                out.push(OsEvent::Key(Key::Char(b as char)));
                 i += 1;
             }
             _ => {
@@ -508,6 +489,8 @@ fn decode_ss3(final_byte: u8) -> Option<Key> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn decode(bytes: &[u8]) -> Vec<Key> {
@@ -516,7 +499,7 @@ mod tests {
         events
             .into_iter()
             .filter_map(|e| match e {
-                TerminalEvent::Key(k) => Some(k),
+                OsEvent::Key(k) => Some(k),
                 _ => None,
             })
             .collect()

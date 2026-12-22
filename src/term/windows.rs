@@ -1,8 +1,8 @@
 use std::ffi::c_void;
-use std::io::{self, Write};
+use std::io;
 use std::mem::zeroed;
 
-use super::{Key, Terminal, TerminalEvent, query_terminal_size};
+use super::{Key, OsEvent};
 
 type Handle = *mut c_void;
 
@@ -242,18 +242,16 @@ fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
     }
 }
 
-/// Windows **Terminal** adapter managing Win32 console modes, UTF-8 code page, and console input.
-pub(super) struct OsTerminal {
+/// Windows input primitive managing Win32 console modes, UTF-8 code page, and console input.
+pub(super) struct OsInput {
     stdin_handle: Handle,
     stdout_handle: Handle,
     saved_in_mode: u32,
     saved_out_mode: u32,
     saved_output_cp: Option<u32>,
-    stdout: io::Stdout,
-    last_size: (usize, usize),
 }
 
-impl OsTerminal {
+impl OsInput {
     /// Enable Win32 VT output, UTF-8 code page, and raw console input (without ANSI screen sequences).
     pub(super) fn open() -> io::Result<Self> {
         let stdin_handle = std_handle(STD_INPUT_HANDLE)?;
@@ -274,14 +272,12 @@ impl OsTerminal {
         };
 
         // Construct RAII guard before mutating console modes so partial failure rolls back cleanly.
-        let terminal = Self {
+        let input = Self {
             stdin_handle,
             stdout_handle,
             saved_in_mode,
             saved_out_mode,
             saved_output_cp,
-            stdout: io::stdout(),
-            last_size: query_terminal_size(),
         };
 
         let out_mode =
@@ -291,47 +287,18 @@ impl OsTerminal {
         let in_mode = ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
         set_console_mode(stdin_handle, in_mode)?;
 
-        Ok(terminal)
-    }
-}
-
-impl Drop for OsTerminal {
-    fn drop(&mut self) {
-        let _ = set_console_mode(self.stdin_handle, self.saved_in_mode);
-        let _ = set_console_mode(self.stdout_handle, self.saved_out_mode);
-        if let Some(cp) = self.saved_output_cp {
-            // SAFETY: restores the previous console output code page.
-            unsafe {
-                let _ = SetConsoleOutputCP(cp);
-            }
-        }
-    }
-}
-
-impl Terminal for OsTerminal {
-    fn size(&self) -> (usize, usize) {
-        query_terminal_size()
+        Ok(input)
     }
 
-    fn write_output(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.stdout.write_all(bytes)?;
-        self.stdout.flush()
-    }
-
-    fn read_events(&mut self, events: &mut Vec<TerminalEvent>) -> io::Result<()> {
-        events.clear();
+    pub(super) fn poll_events(&mut self, out: &mut Vec<OsEvent>) -> io::Result<()> {
+        out.clear();
 
         loop {
             // SAFETY: `stdin_handle` is a valid console input handle.
             match unsafe { WaitForSingleObject(self.stdin_handle, 100) } {
                 WAIT_TIMEOUT => {
-                    let next = query_terminal_size();
-                    if next != self.last_size {
-                        self.last_size = next;
-                        events.push(TerminalEvent::Resize(next.0, next.1));
-                        return Ok(());
-                    }
-                    continue;
+                    out.push(OsEvent::CheckResize);
+                    return Ok(());
                 }
                 WAIT_OBJECT_0 => {}
                 WAIT_FAILED => return Err(io::Error::last_os_error()),
@@ -356,7 +323,7 @@ impl Terminal for OsTerminal {
                     err.raw_os_error(),
                     Some(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF)
                 ) {
-                    events.push(TerminalEvent::Eof);
+                    out.push(OsEvent::Eof);
                     return Ok(());
                 }
                 return Err(err);
@@ -370,23 +337,32 @@ impl Terminal for OsTerminal {
                         if let Some(decoded) = decode_key_event(&key) {
                             let repeats = usize::from(key.w_repeat_count.clamp(1, 64));
                             for _ in 0..repeats {
-                                events.push(TerminalEvent::Key(decoded));
+                                out.push(OsEvent::Key(decoded));
                             }
                         }
                     }
                     WINDOW_BUFFER_SIZE_EVENT => {
-                        let next = query_terminal_size();
-                        if next != self.last_size {
-                            self.last_size = next;
-                            events.push(TerminalEvent::Resize(next.0, next.1));
-                        }
+                        out.push(OsEvent::CheckResize);
                     }
                     _ => {}
                 }
             }
 
-            if !events.is_empty() {
+            if !out.is_empty() {
                 return Ok(());
+            }
+        }
+    }
+}
+
+impl Drop for OsInput {
+    fn drop(&mut self) {
+        let _ = set_console_mode(self.stdin_handle, self.saved_in_mode);
+        let _ = set_console_mode(self.stdout_handle, self.saved_out_mode);
+        if let Some(cp) = self.saved_output_cp {
+            // SAFETY: restores the previous console output code page.
+            unsafe {
+                let _ = SetConsoleOutputCP(cp);
             }
         }
     }

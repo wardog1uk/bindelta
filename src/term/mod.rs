@@ -10,7 +10,7 @@ use windows as platform;
 
 use std::env;
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, Write as _};
 
 use crate::viewer::{Navigation, Viewer};
 
@@ -40,6 +40,14 @@ pub enum Key {
 pub enum TerminalEvent {
     Key(Key),
     Resize(usize, usize),
+    Eof,
+}
+
+/// Low-level event reported by a platform input adapter before resize deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsEvent {
+    Key(Key),
+    CheckResize,
     Eof,
 }
 
@@ -74,9 +82,73 @@ pub fn query_terminal_size() -> (usize, usize) {
     (120, 32)
 }
 
+/// Shared host **Terminal** adapter owning stdout flushing, size fallback, and
+/// resize-change deduplication over a downward-only platform input primitive.
+struct HostTerminal {
+    input: platform::OsInput,
+    stdout: io::Stdout,
+    last_size: (usize, usize),
+    raw: Vec<OsEvent>,
+}
+
+impl HostTerminal {
+    fn open() -> io::Result<Self> {
+        let input = platform::OsInput::open()?;
+        Ok(Self {
+            input,
+            stdout: io::stdout(),
+            last_size: query_terminal_size(),
+            raw: Vec::with_capacity(16),
+        })
+    }
+}
+
+impl Terminal for HostTerminal {
+    fn size(&self) -> (usize, usize) {
+        query_terminal_size()
+    }
+
+    fn write_output(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stdout.write_all(bytes)?;
+        self.stdout.flush()
+    }
+
+    fn read_events(&mut self, events: &mut Vec<TerminalEvent>) -> io::Result<()> {
+        events.clear();
+        loop {
+            self.input.poll_events(&mut self.raw)?;
+            translate_os_events(&self.raw, &mut self.last_size, query_terminal_size, events);
+            if !events.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn translate_os_events(
+    raw: &[OsEvent],
+    last_size: &mut (usize, usize),
+    mut query_size: impl FnMut() -> (usize, usize),
+    out: &mut Vec<TerminalEvent>,
+) {
+    for &event in raw {
+        match event {
+            OsEvent::Key(key) => out.push(TerminalEvent::Key(key)),
+            OsEvent::Eof => out.push(TerminalEvent::Eof),
+            OsEvent::CheckResize => {
+                let next = query_size();
+                if next != *last_size {
+                    *last_size = next;
+                    out.push(TerminalEvent::Resize(next.0, next.1));
+                }
+            }
+        }
+    }
+}
+
 /// Open the host OS **Terminal** and run a **Terminal Session** over `viewer` until exit.
 pub fn run_session(viewer: &mut Viewer) -> io::Result<()> {
-    let mut terminal = platform::OsTerminal::open()?;
+    let mut terminal = HostTerminal::open()?;
     run_session_with(&mut terminal, viewer)
 }
 
@@ -584,5 +656,48 @@ mod tests {
         assert_eq!(fake.writes.len(), 2);
         assert_eq!(fake.writes[0].as_bytes(), ANSI_ENTER);
         assert_eq!(fake.writes[1].as_bytes(), ANSI_EXIT);
+    }
+
+    #[test]
+    fn host_event_translation_deduplicates_resizes_and_preserves_batch_order() {
+        let mut last_size = (120, 32);
+        let mut out = Vec::new();
+
+        // Unchanged size suppresses CheckResize completely.
+        translate_os_events(
+            &[OsEvent::CheckResize, OsEvent::CheckResize],
+            &mut last_size,
+            || (120, 32),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert_eq!(last_size, (120, 32));
+
+        // Mixed batch preserves order and deduplicates consecutive CheckResize at the same size.
+        let mut sizes = [(100, 28), (100, 28), (90, 24)].into_iter();
+        translate_os_events(
+            &[
+                OsEvent::Key(Key::Right),
+                OsEvent::CheckResize,
+                OsEvent::CheckResize,
+                OsEvent::Key(Key::Down),
+                OsEvent::CheckResize,
+                OsEvent::Eof,
+            ],
+            &mut last_size,
+            || sizes.next().unwrap(),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                TerminalEvent::Key(Key::Right),
+                TerminalEvent::Resize(100, 28),
+                TerminalEvent::Key(Key::Down),
+                TerminalEvent::Resize(90, 24),
+                TerminalEvent::Eof,
+            ]
+        );
+        assert_eq!(last_size, (90, 24));
     }
 }
