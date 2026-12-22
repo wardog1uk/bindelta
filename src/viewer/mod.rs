@@ -373,6 +373,51 @@ mod tests {
     }
 
     #[test]
+    fn inspector_card_centers_contents_for_normal_and_empty_diffs() {
+        let inspector_inner = |report: &DiffReport, width: usize| -> String {
+            let viewer = Viewer::new(report.clone(), width, 24);
+            let frame = strip_ansi(&viewer.render_frame());
+            let lines: Vec<&str> = frame.lines().collect();
+            // Bottom 4 lines: inspector top border, inspector body, inspector bottom border, status bar.
+            let body = lines[lines.len() - 3];
+            assert_eq!(body.chars().count(), width);
+            let inner = body
+                .strip_prefix('│')
+                .and_then(|s| s.strip_suffix('│'))
+                .expect("inspector borders");
+            inner.to_string()
+        };
+
+        let assert_centered = |inner: &str| {
+            let left_pad = inner.chars().take_while(|&c| c == ' ').count();
+            let right_pad = inner.chars().rev().take_while(|&c| c == ' ').count();
+            assert!(
+                left_pad > 0 && right_pad > 0,
+                "expected symmetric padding inside inspector: {inner:?}"
+            );
+            assert!(
+                left_pad.abs_diff(right_pad) <= 1,
+                "expected centered inspector contents (left={left_pad}, right={right_pad}): {inner:?}"
+            );
+        };
+
+        let report = sample_report();
+        for width in [90, 120, 160] {
+            assert_centered(&inspector_inner(&report, width));
+        }
+
+        let empty = DiffReport::compute(
+            FileData::from_bytes("a.bin", Vec::new()),
+            FileData::from_bytes("b.bin", Vec::new()),
+        );
+        for width in [60, 120] {
+            let inner = inspector_inner(&empty, width);
+            assert!(inner.contains("Both files are empty (0 bytes)"));
+            assert_centered(&inner);
+        }
+    }
+
+    #[test]
     fn cursor_row_preserves_elevated_bg_while_keeping_diff_and_cursor_tints() {
         let mut left = vec![0x41u8; 64];
         let mut right = left.clone();

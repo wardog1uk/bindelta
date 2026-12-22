@@ -682,18 +682,16 @@ fn paint_inspector_card(
     }
 
     if max_len == 0 {
-        canvas.put_str(
-            inner.x,
-            inner.y,
-            inner.right(),
-            " Both files are empty (0 bytes)",
-            Style::new(FG_DIM, BG_SURFACE),
+        canvas.put_spans_centered(
+            inner,
+            &[Span::new("Both files are empty (0 bytes)", FG_DIM)],
+            BG_SURFACE,
         );
         return;
     }
 
     let off = insp.offset;
-    let off_label = format!(" @0x{}", format_offset(off, layout.offset_digits));
+    let off_label = format!("@0x{}", format_offset(off, layout.offset_digits));
     let dec_label = format!(" ({off})");
     let left_label = format!("L:{l_txt}");
     let right_label = format!("R:{r_txt}");
@@ -724,7 +722,7 @@ fn paint_inspector_card(
             Span::new(" ", FG_PRIMARY),
             Span::new(&int_label, FG_MUTED),
         ];
-        canvas.put_spans(inner.x, inner.y, inner.right(), &spans, BG_SURFACE);
+        canvas.put_spans_centered(inner, &spans, BG_SURFACE);
     } else {
         let spans = [
             Span::bold(&off_label, FG_SKY),
@@ -745,7 +743,7 @@ fn paint_inspector_card(
             Span::new(" ", FG_PRIMARY),
             Span::new(&int_label, FG_MUTED),
         ];
-        canvas.put_spans(inner.x, inner.y, inner.right(), &spans, BG_SURFACE);
+        canvas.put_spans_centered(inner, &spans, BG_SURFACE);
     }
 }
 
