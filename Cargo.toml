@@ -3,6 +3,7 @@ name = "bindelta"
 version = "0.1.0"
 edition = "2024"
 description = "A console-based binary file diff viewer"
+repository = "https://github.com/wardog1uk/bindelta"
 
 [dependencies]
 
@@ -10,3 +11,8 @@ description = "A console-based binary file diff viewer"
 strip = true      # Removes debug symbols
 lto = true        # Enables Link Time Optimization
 codegen-units = 1 # Improves optimization at the cost of compile time
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
