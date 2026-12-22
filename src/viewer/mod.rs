@@ -1,12 +1,10 @@
 mod canvas;
 mod layout;
 mod render;
-mod screen;
 
 use crate::diff::DiffReport;
 
 use self::layout::Layout;
-use self::screen::ScreenBuffer;
 
 /// Pure diff-viewing navigation commands handled by a [`Viewer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +110,7 @@ impl Viewer {
     ///
     /// Side-effect-free: never mutates scroll or carries interactive diff state.
     pub fn render_frame(&self) -> String {
-        render::render_lines(self).join("\n")
+        render::render_frame(self)
     }
 
     fn diff(&self) -> &DiffReport {
@@ -184,27 +182,6 @@ impl Viewer {
         } else {
             self.cursor = self.diff.hunks[self.diff.hunks.len() - 1].start;
         }
-    }
-}
-
-/// Session-scoped incremental ANSI patch generator backed by a private screen buffer.
-#[derive(Debug, Default)]
-pub struct FrameDiffer {
-    screen: ScreenBuffer,
-}
-
-impl FrameDiffer {
-    /// Create a fresh differ whose first non-zero render emits a full clear and redraw.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Render `viewer` and return the minimal synchronized ANSI patch needed to update
-    /// the screen, or `None` when nothing changed or the viewport is zero-sized.
-    pub fn render_patch(&mut self, viewer: &Viewer) -> Option<String> {
-        let (width, height) = viewer.size();
-        let lines = render::render_lines(viewer);
-        self.screen.diff_frame(width, height, lines)
     }
 }
 
@@ -421,49 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_differ_emits_full_then_minimal_patches_and_resets_across_sessions() {
-        let mut viewer = Viewer::new(sample_report(), 120, 32);
-        let mut differ = FrameDiffer::new();
-
-        // Initial draw clears and paints all rows inside synchronized output.
-        let initial = differ.render_patch(&viewer).expect("initial full frame");
-        assert!(initial.starts_with("\x1b[?2026h\x1b[H\x1b[2J"));
-        assert!(initial.contains("\x1b[1;1H"));
-        assert!(initial.contains("\x1b[32;1H"));
-        assert!(initial.ends_with("\x1b[?2026l"));
-
-        // Unchanged frame returns None.
-        assert!(differ.render_patch(&viewer).is_none());
-
-        // Single-byte step emits partial row patch without clearing.
-        assert!(viewer.navigate(Navigation::MoveBytes(1)));
-        let patch = differ.render_patch(&viewer).expect("cursor step patch");
-        assert!(patch.starts_with("\x1b[?2026h"));
-        assert!(patch.ends_with("\x1b[?2026l"));
-        assert!(!patch.contains("\x1b[2J"));
-        assert!(patch.matches(";1H").count() < 16);
-
-        // Resize triggers a full clear and redraw at new dimensions.
-        assert!(viewer.resize(80, 24));
-        let resized = differ.render_patch(&viewer).expect("resize redraw");
-        assert!(resized.contains("\x1b[2J"));
-        assert!(resized.contains("\x1b[24;1H"));
-        assert!(!resized.contains("\x1b[25;1H"));
-
-        // A fresh FrameDiffer on the same Viewer always emits a full redraw.
-        let mut fresh_differ = FrameDiffer::new();
-        let fresh = fresh_differ
-            .render_patch(&viewer)
-            .expect("fresh session must redraw");
-        assert!(fresh.starts_with("\x1b[?2026h\x1b[H\x1b[2J"));
-
-        // Zero-sized Viewer produces empty static frame and None patch.
-        let zero = Viewer::new(sample_report(), 0, 0);
-        assert!(zero.render_frame().is_empty());
-        assert!(FrameDiffer::new().render_patch(&zero).is_none());
-    }
-
-    #[test]
     fn cursor_row_preserves_elevated_bg_while_keeping_diff_and_cursor_tints() {
         let mut left = vec![0x41u8; 64];
         let mut right = left.clone();
@@ -566,6 +500,10 @@ mod tests {
     #[test]
     fn ultra_small_viewports_never_panic_and_match_exact_dimensions() {
         let report = sample_report();
+        assert!(Viewer::new(report.clone(), 0, 0).render_frame().is_empty());
+        assert!(Viewer::new(report.clone(), 0, 10).render_frame().is_empty());
+        assert!(Viewer::new(report.clone(), 10, 0).render_frame().is_empty());
+
         for &(w, h) in &[(1, 1), (3, 1), (3, 3), (4, 2), (10, 4), (20, 8)] {
             let viewer = Viewer::new(report.clone(), w, h);
             let frame = viewer.render_frame();

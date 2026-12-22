@@ -9,9 +9,10 @@ use unix as platform;
 use windows as platform;
 
 use std::env;
+use std::fmt::Write as _;
 use std::io;
 
-use crate::viewer::{FrameDiffer, Navigation, Viewer};
+use crate::viewer::{Navigation, Viewer};
 
 const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
 const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m";
@@ -81,8 +82,7 @@ pub fn run_session(viewer: &mut Viewer) -> io::Result<()> {
 
 /// Run a **Terminal Session** over any **Terminal** adapter and [`Viewer`] until quit or EOF.
 pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> io::Result<()> {
-    let guard = ScreenGuard::enter(terminal)?;
-    let mut differ = FrameDiffer::new();
+    let mut guard = ScreenGuard::enter(terminal)?;
     let mut events = Vec::with_capacity(16);
 
     let (init_w, init_h) = guard.terminal.size();
@@ -91,9 +91,7 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
 
     loop {
         if dirty {
-            if let Some(patch) = differ.render_patch(viewer) {
-                guard.terminal.write_output(patch.as_bytes())?;
-            }
+            guard.present(viewer.size(), viewer.render_frame())?;
             dirty = false;
         }
 
@@ -133,13 +131,16 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
     guard.exit()
 }
 
-/// RAII guard for alternate-screen and cursor-visibility ANSI sequences.
+/// RAII guard for alternate-screen, cursor-visibility, and synchronized row-diffing
+/// ANSI screen-control sequences.
 ///
 /// Holding `&'a mut T` statically guarantees `ANSI_EXIT` flushes before an owning
 /// OS **Terminal** adapter drops and restores raw console modes.
 struct ScreenGuard<'a, T: Terminal> {
     terminal: &'a mut T,
     active: bool,
+    prev_size: (usize, usize),
+    prev_frame: String,
 }
 
 impl<'a, T: Terminal> ScreenGuard<'a, T> {
@@ -147,14 +148,80 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
         let guard = Self {
             terminal,
             active: true,
+            prev_size: (0, 0),
+            prev_frame: String::new(),
         };
         guard.terminal.write_output(ANSI_ENTER)?;
         Ok(guard)
     }
 
+    /// Flush a synchronized ANSI patch (full redraw on first frame or resize, or
+    /// changed rows only thereafter) when `next_frame` differs from the previous frame.
+    fn present(&mut self, size: (usize, usize), next_frame: String) -> io::Result<()> {
+        if size.0 == 0 || size.1 == 0 || next_frame.is_empty() {
+            self.prev_size = (0, 0);
+            self.prev_frame.clear();
+            return Ok(());
+        }
+
+        if !self.prev_frame.is_empty() && self.prev_size == size && self.prev_frame == next_frame {
+            return Ok(());
+        }
+
+        let patch = if self.prev_frame.is_empty() || self.prev_size != size {
+            build_full_redraw(&next_frame)
+        } else {
+            build_row_patch(&self.prev_frame, &next_frame)
+                .unwrap_or_else(|| build_full_redraw(&next_frame))
+        };
+
+        if !patch.is_empty() {
+            self.terminal.write_output(patch.as_bytes())?;
+        }
+        self.prev_size = size;
+        self.prev_frame = next_frame;
+        Ok(())
+    }
+
     fn exit(mut self) -> io::Result<()> {
         self.active = false;
         self.terminal.write_output(ANSI_EXIT)
+    }
+}
+
+fn build_full_redraw(frame: &str) -> String {
+    let mut out = String::with_capacity(frame.len() + 64);
+    out.push_str("\x1b[?2026h\x1b[H\x1b[2J");
+    for (idx, line) in frame.split('\n').enumerate() {
+        let _ = write!(out, "\x1b[{};1H{line}", idx + 1);
+    }
+    out.push_str("\x1b[?2026l");
+    out
+}
+
+fn build_row_patch(prev_frame: &str, next_frame: &str) -> Option<String> {
+    let mut prev_lines = prev_frame.split('\n');
+    let mut next_lines = next_frame.split('\n');
+    let mut body = String::new();
+    let mut row = 1usize;
+
+    loop {
+        match (prev_lines.next(), next_lines.next()) {
+            (Some(prev), Some(next)) => {
+                if prev != next {
+                    let _ = write!(body, "\x1b[{row};1H{next}");
+                }
+                row += 1;
+            }
+            (None, None) => break,
+            _ => return None,
+        }
+    }
+
+    if body.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("\x1b[?2026h{body}\x1b[?2026l"))
     }
 }
 
@@ -501,5 +568,21 @@ mod tests {
         let mid_err = run_session_with(&mut fake, &mut viewer).unwrap_err();
         assert_eq!(mid_err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
+    }
+
+    #[test]
+    fn session_skips_frame_write_when_viewport_is_zero_sized() {
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", vec![0x41; 16]),
+            FileData::from_bytes("b.bin", vec![0x42; 16]),
+        );
+        let mut viewer = Viewer::new(report, 0, 0);
+        let mut fake = FakeTerminal::new((0, 0), [vec![TerminalEvent::Key(Key::Char('q'))]]);
+
+        run_session_with(&mut fake, &mut viewer).unwrap();
+
+        assert_eq!(fake.writes.len(), 2);
+        assert_eq!(fake.writes[0].as_bytes(), ANSI_ENTER);
+        assert_eq!(fake.writes[1].as_bytes(), ANSI_EXIT);
     }
 }

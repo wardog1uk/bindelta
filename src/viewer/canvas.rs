@@ -331,17 +331,19 @@ impl Canvas {
         }
     }
 
-    /// Emit each row as a single-pass ANSI string with minimal SGR delta transitions
-    /// and a single `\x1b[0m` reset at the end of the row.
-    pub(super) fn into_lines(self) -> Vec<String> {
+    /// Emit the entire grid as a single `\n`-joined ANSI frame with minimal SGR delta
+    /// transitions and a single `\x1b[0m` reset at the end of each row.
+    pub(super) fn into_frame(self) -> String {
         if self.width == 0 || self.height == 0 {
-            return Vec::new();
+            return String::new();
         }
 
-        let mut lines = Vec::with_capacity(self.height);
+        let mut out = String::with_capacity(self.width * self.height * 4);
         for y in 0..self.height {
+            if y > 0 {
+                out.push('\n');
+            }
             let row = &self.cells[y * self.width..(y + 1) * self.width];
-            let mut out = String::with_capacity(self.width * 4);
             let mut cur_fg: Option<Color> = None;
             let mut cur_bg: Option<Color> = None;
             let mut cur_bold = false;
@@ -381,9 +383,8 @@ impl Canvas {
             }
 
             out.push_str("\x1b[0m");
-            lines.push(out);
         }
-        lines
+        out
     }
 }
 

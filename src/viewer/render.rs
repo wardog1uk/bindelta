@@ -11,11 +11,11 @@ use super::layout::{Layout, Rect};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Render the full terminal frame for `viewer` as individual exact-width ANSI lines.
-pub(super) fn render_lines(viewer: &Viewer) -> Vec<String> {
+/// Render the full terminal frame for `viewer` as a `\n`-joined exact-width ANSI string.
+pub(super) fn render_frame(viewer: &Viewer) -> String {
     let layout = viewer.layout();
     if layout.width == 0 || layout.height == 0 {
-        return Vec::new();
+        return String::new();
     }
 
     let mut canvas = Canvas::new(layout.width, layout.height, BG_CANVAS);
@@ -33,7 +33,7 @@ pub(super) fn render_lines(viewer: &Viewer) -> Vec<String> {
         paint_status_bar(&mut canvas, &layout);
     }
 
-    canvas.into_lines()
+    canvas.into_frame()
 }
 
 fn truncate_plain(s: &str, max_chars: usize) -> String {
