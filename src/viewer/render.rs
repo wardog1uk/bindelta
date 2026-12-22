@@ -1,4 +1,4 @@
-use crate::diff::{ByteRelation, HunkKind};
+use crate::diff::{ByteRelation, HunkKind, OffsetInspection, is_printable_ascii};
 
 use super::Viewer;
 use super::canvas::{
@@ -19,15 +19,16 @@ pub(super) fn render_frame(viewer: &Viewer) -> String {
     }
 
     let mut canvas = Canvas::new(layout.width, layout.height, BG_CANVAS);
+    let insp = viewer.diff().inspect(viewer.cursor());
 
     if !layout.summary.is_empty() {
-        paint_summary_card(&mut canvas, viewer, &layout);
+        paint_summary_card(&mut canvas, viewer, &layout, &insp);
     }
     if !layout.left_pane.is_empty() {
         paint_dual_panes(&mut canvas, viewer, &layout);
     }
     if !layout.inspector.is_empty() {
-        paint_inspector_card(&mut canvas, viewer, &layout);
+        paint_inspector_card(&mut canvas, viewer, &layout, &insp);
     }
     if !layout.status.is_empty() {
         paint_status_bar(&mut canvas, &layout);
@@ -61,10 +62,6 @@ fn format_size_delta(delta: isize) -> String {
 
 fn format_offset(off: usize, digits: usize) -> String {
     format!("{off:0digits$X}")
-}
-
-fn is_printable_ascii(b: u8) -> bool {
-    (0x20..=0x7E).contains(&b)
 }
 
 fn ascii_char(b: u8) -> char {
@@ -187,11 +184,16 @@ fn ascii_byte_style(
     }
 }
 
-fn paint_summary_card(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+fn paint_summary_card(
+    canvas: &mut Canvas,
+    viewer: &Viewer,
+    layout: &Layout,
+    insp: &OffsetInspection,
+) {
     let diff = viewer.diff();
-    let active_hunk = viewer.active_hunk_index().map(|i| &diff.hunks[i]);
+    let hunk_count = diff.hunk_count();
     let delta_str = format_size_delta(diff.size_delta);
-    let hunks_label = format!("HUNKS ({})", diff.hunks.len());
+    let hunks_label = format!("HUNKS ({hunk_count})");
 
     let title_left = [
         Span::bold("SIMILARITY", FG_SKY),
@@ -203,14 +205,14 @@ fn paint_summary_card(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let title_right_ident;
     let title_right_active;
     let title_right_delta;
-    let title_right: &[Span<'_>] = if diff.hunks.is_empty() {
+    let title_right: &[Span<'_>] = if hunk_count == 0 {
         title_right_ident = [
             Span::new("Identical", FG_GREEN),
             Span::new(" · ", FG_MUTED),
             Span::new(&delta_str, FG_MOD),
         ];
         &title_right_ident
-    } else if let Some(h) = active_hunk {
+    } else if let Some(h) = insp.hunk {
         hunk_badge = format!("#{} {}", h.id, hunk_tag(h.kind));
         title_right_active = [
             Span::new(&hunk_badge, hunk_color(h.kind)),
@@ -612,10 +614,15 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     }
 }
 
-fn paint_inspector_card(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+fn paint_inspector_card(
+    canvas: &mut Canvas,
+    viewer: &Viewer,
+    layout: &Layout,
+    insp: &OffsetInspection,
+) {
     let diff = viewer.diff();
     let max_len = diff.max_len();
-    let insp = diff.inspect(viewer.cursor());
+    let hunk_count = diff.hunk_count();
 
     let l_txt = insp.left.map_or("--".to_string(), |b| {
         if layout.wide_inspector_bits {
@@ -648,11 +655,11 @@ fn paint_inspector_card(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
         Some((a, b)) => format!("u32le:{a}→{b}"),
         None => "u32le:-".to_string(),
     };
-    let hunk_info = if diff.hunks.is_empty() {
+    let hunk_info = if hunk_count == 0 {
         "Identical files".to_string()
     } else {
-        insp.hunk_index
-            .map(|i| format!("Hunk #{}/{}", i + 1, diff.hunks.len()))
+        insp.hunk
+            .map(|h| format!("Hunk #{}/{hunk_count}", h.id))
             .unwrap_or_else(|| "Equal region".to_string())
     };
 

@@ -55,7 +55,7 @@ pub enum HunkKind {
 }
 
 /// A grouped region of differing bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hunk {
     pub id: usize,
     pub start: usize,
@@ -84,7 +84,7 @@ pub struct OffsetInspection {
     pub diff_bits: Option<u32>,
     pub u16_le: Option<(u16, u16)>,
     pub u32_le: Option<(u32, u32)>,
-    pub hunk_index: Option<usize>,
+    pub hunk: Option<Hunk>,
 }
 
 /// Full comparison report between two binary files.
@@ -92,7 +92,7 @@ pub struct OffsetInspection {
 pub struct DiffReport {
     pub left: FileData,
     pub right: FileData,
-    pub hunks: Vec<Hunk>,
+    hunks: Vec<Hunk>,
     pub counts: HunkCounts,
     pub total_changed_bytes: usize,
     pub identical_pct: f64,
@@ -167,14 +167,42 @@ impl DiffReport {
         (row_start..end).any(|i| self.relation_at(i) != ByteRelation::Equal)
     }
 
-    /// Index of the hunk containing `offset`, if any.
-    pub fn hunk_index_at(&self, offset: usize) -> Option<usize> {
-        self.hunks
-            .iter()
-            .position(|h| offset >= h.start && offset < h.end)
+    /// Total number of grouped **Hunk**s in this **Diff Report**.
+    pub fn hunk_count(&self) -> usize {
+        self.hunks.len()
     }
 
-    /// Inspect byte values, XOR/bit delta, little-endian integer views, and containing hunk at `offset`.
+    /// Start offset of the first **Hunk**, or `None` when both files are identical.
+    pub fn first_hunk_start(&self) -> Option<usize> {
+        self.hunks.first().map(|h| h.start)
+    }
+
+    /// Start offset of the next **Hunk** strictly after `offset`, wrapping around to the first.
+    pub fn next_hunk_start(&self, offset: usize) -> Option<usize> {
+        if self.hunks.is_empty() {
+            return None;
+        }
+        let idx = self.hunks.partition_point(|h| h.start <= offset);
+        let target = if idx < self.hunks.len() { idx } else { 0 };
+        Some(self.hunks[target].start)
+    }
+
+    /// Start offset of the previous **Hunk** before `offset` (or before the hunk containing
+    /// `offset`), wrapping around to the last.
+    pub fn prev_hunk_start(&self, offset: usize) -> Option<usize> {
+        if self.hunks.is_empty() {
+            return None;
+        }
+        let idx = self.hunks.partition_point(|h| h.end <= offset);
+        let target = if idx > 0 {
+            idx - 1
+        } else {
+            self.hunks.len() - 1
+        };
+        Some(self.hunks[target].start)
+    }
+
+    /// Inspect byte values, XOR/bit delta, little-endian integer views, and containing **Hunk** at `offset`.
     pub fn inspect(&self, offset: usize) -> OffsetInspection {
         let left = self.left.bytes.get(offset).copied();
         let right = self.right.bytes.get(offset).copied();
@@ -188,7 +216,7 @@ impl DiffReport {
             read_u16_le(&self.left.bytes, offset).zip(read_u16_le(&self.right.bytes, offset));
         let u32_le =
             read_u32_le(&self.left.bytes, offset).zip(read_u32_le(&self.right.bytes, offset));
-        let hunk_index = self.hunk_index_at(offset);
+        let hunk = self.hunk_at(offset);
 
         OffsetInspection {
             offset,
@@ -199,8 +227,13 @@ impl DiffReport {
             diff_bits,
             u16_le,
             u32_le,
-            hunk_index,
+            hunk,
         }
+    }
+
+    fn hunk_at(&self, offset: usize) -> Option<Hunk> {
+        let idx = self.hunks.partition_point(|h| h.end <= offset);
+        self.hunks.get(idx).copied().filter(|h| offset >= h.start)
     }
 }
 
@@ -331,7 +364,7 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn is_printable_ascii(b: u8) -> bool {
+pub fn is_printable_ascii(b: u8) -> bool {
     (0x20..=0x7E).contains(&b)
 }
 
@@ -472,16 +505,19 @@ mod tests {
         assert_eq!(eq.diff_bits, Some(0));
         assert_eq!(eq.u16_le, Some((0x0201, 0x0201)));
         assert_eq!(eq.u32_le, Some((0x0403_0201, 0x04FF_0201)));
-        assert_eq!(eq.hunk_index, None);
+        assert_eq!(eq.hunk, None);
 
-        // Modified byte inside hunk #0 (0x03 ^ 0xFF = 0xFC -> 6 differing bits)
+        // Modified byte inside hunk #1 (0x03 ^ 0xFF = 0xFC -> 6 differing bits)
         let modified = report.inspect(2);
         assert_eq!(modified.relation, ByteRelation::Modified);
         assert_eq!(modified.xor, Some(0xFC));
         assert_eq!(modified.diff_bits, Some(6));
         assert_eq!(modified.u16_le, Some((0x0403, 0x04FF)));
         assert_eq!(modified.u32_le, Some((0x2010_0403, 0x2010_04FF)));
-        assert_eq!(modified.hunk_index, Some(0));
+        assert_eq!(
+            modified.hunk.map(|h| (h.id, h.kind)),
+            Some((1, HunkKind::Mod))
+        );
 
         // Near EOF of shorter file: u16_le valid, u32_le None
         let near_eof = report.inspect(4);
@@ -497,7 +533,7 @@ mod tests {
         assert_eq!(added.diff_bits, None);
         assert_eq!(added.u16_le, None);
         assert_eq!(added.u32_le, None);
-        assert_eq!(added.hunk_index, Some(0));
+        assert_eq!(added.hunk.map(|h| h.id), Some(1));
 
         // Deleted byte past right EOF
         let del_report = DiffReport::compute(
@@ -509,7 +545,10 @@ mod tests {
         assert_eq!(deleted.right, None);
         assert_eq!(deleted.relation, ByteRelation::Deleted);
         assert_eq!(deleted.xor, None);
-        assert_eq!(deleted.hunk_index, Some(0));
+        assert_eq!(
+            deleted.hunk.map(|h| (h.id, h.kind)),
+            Some((1, HunkKind::Del))
+        );
 
         // Empty files inspect safely without underflow
         let empty_report = DiffReport::compute(
@@ -521,6 +560,56 @@ mod tests {
         assert_eq!(empty.right, None);
         assert_eq!(empty.relation, ByteRelation::Equal);
         assert_eq!(empty.xor, None);
-        assert_eq!(empty.hunk_index, None);
+        assert_eq!(empty.hunk, None);
+    }
+
+    #[test]
+    fn hunk_traversal_searches_and_wraps_across_all_positions() {
+        let identical = DiffReport::compute(
+            FileData::from_bytes("a.bin", vec![0u8; 32]),
+            FileData::from_bytes("b.bin", vec![0u8; 32]),
+        );
+        assert_eq!(identical.hunk_count(), 0);
+        assert_eq!(identical.first_hunk_start(), None);
+        assert_eq!(identical.next_hunk_start(0), None);
+        assert_eq!(identical.prev_hunk_start(0), None);
+
+        let left = vec![0u8; 128];
+        let mut right = left.clone();
+        // Hunk #1: 10..15, Hunk #2: 40..43, Hunk #3: 90..91
+        right[10] = 1;
+        right[14] = 1;
+        right[40] = 2;
+        right[42] = 2;
+        right[90] = 3;
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        assert_eq!(report.hunk_count(), 3);
+        assert_eq!(report.first_hunk_start(), Some(10));
+
+        // Forward traversal: before first, at start, inside hunk, between hunks, at/after last
+        assert_eq!(report.next_hunk_start(0), Some(10));
+        assert_eq!(report.next_hunk_start(10), Some(40));
+        assert_eq!(report.next_hunk_start(12), Some(40));
+        assert_eq!(report.next_hunk_start(25), Some(40));
+        assert_eq!(report.next_hunk_start(40), Some(90));
+        assert_eq!(report.next_hunk_start(90), Some(10));
+        assert_eq!(report.next_hunk_start(120), Some(10));
+
+        // Backward traversal: before first, at/inside first, between hunks, inside second, after last
+        assert_eq!(report.prev_hunk_start(0), Some(90));
+        assert_eq!(report.prev_hunk_start(10), Some(90));
+        assert_eq!(report.prev_hunk_start(14), Some(90));
+        assert_eq!(report.prev_hunk_start(15), Some(10));
+        assert_eq!(report.prev_hunk_start(39), Some(10));
+        assert_eq!(report.prev_hunk_start(40), Some(10));
+        assert_eq!(report.prev_hunk_start(42), Some(10));
+        assert_eq!(report.prev_hunk_start(43), Some(40));
+        assert_eq!(report.prev_hunk_start(90), Some(40));
+        assert_eq!(report.prev_hunk_start(91), Some(90));
+        assert_eq!(report.prev_hunk_start(127), Some(90));
     }
 }

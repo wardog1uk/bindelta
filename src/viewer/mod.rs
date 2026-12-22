@@ -34,7 +34,7 @@ impl Viewer {
     /// Initialize a [`Viewer`] sized to `(width, height)`, positioning the cursor on
     /// the first hunk (or `0` when identical/empty) and clamping scroll immediately.
     pub fn new(diff: DiffReport, width: usize, height: usize) -> Self {
-        let cursor = diff.hunks.first().map_or(0, |h| h.start);
+        let cursor = diff.first_hunk_start().unwrap_or(0);
         let mut viewer = Self {
             diff,
             cursor,
@@ -98,8 +98,16 @@ impl Viewer {
             Navigation::JumpEnd => {
                 self.cursor = self.diff.max_len().saturating_sub(1);
             }
-            Navigation::NextHunk => self.jump_next_hunk(),
-            Navigation::PrevHunk => self.jump_prev_hunk(),
+            Navigation::NextHunk => {
+                if let Some(off) = self.diff.next_hunk_start(self.cursor) {
+                    self.cursor = off;
+                }
+            }
+            Navigation::PrevHunk => {
+                if let Some(off) = self.diff.prev_hunk_start(self.cursor) {
+                    self.cursor = off;
+                }
+            }
         }
 
         self.clamp_scroll();
@@ -123,10 +131,6 @@ impl Viewer {
 
     fn layout(&self) -> Layout {
         Layout::compute(self.diff.max_len(), self.width, self.height)
-    }
-
-    fn active_hunk_index(&self) -> Option<usize> {
-        self.diff.hunk_index_at(self.cursor)
     }
 
     fn clamp_scroll(&mut self) {
@@ -153,35 +157,6 @@ impl Viewer {
         } else {
             self.cursor.saturating_add(delta as usize).min(max_idx)
         };
-    }
-
-    fn jump_next_hunk(&mut self) {
-        if self.diff.hunks.is_empty() {
-            return;
-        }
-        if let Some(h) = self.diff.hunks.iter().find(|h| h.start > self.cursor) {
-            self.cursor = h.start;
-        } else {
-            self.cursor = self.diff.hunks[0].start;
-        }
-    }
-
-    fn jump_prev_hunk(&mut self) {
-        if self.diff.hunks.is_empty() {
-            return;
-        }
-        if let Some(h) = self.diff.hunks.iter().rev().find(|h| h.end <= self.cursor) {
-            self.cursor = h.start;
-        } else if let Some(idx) = self.active_hunk_index() {
-            let prev = if idx == 0 {
-                self.diff.hunks.len() - 1
-            } else {
-                idx - 1
-            };
-            self.cursor = self.diff.hunks[prev].start;
-        } else {
-            self.cursor = self.diff.hunks[self.diff.hunks.len() - 1].start;
-        }
     }
 }
 
