@@ -1,11 +1,11 @@
 use std::process::ExitCode;
 
-use bindelta::{Command, USAGE, parse_args, run_diff};
+use bindelta::{Command, format_usage, parse_args, run_diff};
 
 fn main() -> ExitCode {
     match parse_args(std::env::args_os()) {
-        Ok(Command::Help) => {
-            println!("{USAGE}");
+        Ok(Command::Help { program }) => {
+            println!("{}", format_usage(&program));
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
@@ -20,7 +20,7 @@ fn main() -> ExitCode {
             }
         },
         Err(err) => {
-            eprintln!("error: {err}\n\n{USAGE}");
+            eprintln!("{err}");
             ExitCode::FAILURE
         }
     }

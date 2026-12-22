@@ -6,7 +6,7 @@ mod viewer;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
-pub use cli::{Command, USAGE, parse_args};
+pub use cli::{CliError, Command, format_usage, parse_args};
 
 use crate::diff::{DiffReport, FileData};
 use crate::viewer::Viewer;
