@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 
-use super::{Key, OsEvent};
+use super::{Key, MouseEvent, OsEvent};
 
 mod sys {
     use std::ffi::{c_int, c_short, c_ushort};
@@ -306,6 +306,7 @@ pub(super) struct OsInput {
     saved_stty: Option<String>,
     _sigwinch: sys::SigwinchGuard,
     stdin: io::Stdin,
+    pending: Vec<u8>,
 }
 
 impl OsInput {
@@ -333,6 +334,7 @@ impl OsInput {
             saved_stty: saved,
             _sigwinch: sigwinch,
             stdin: io::stdin(),
+            pending: Vec::with_capacity(64),
         })
     }
 
@@ -360,15 +362,22 @@ impl OsInput {
     }
 
     fn read_stdin_batch(&mut self, out: &mut Vec<OsEvent>) -> io::Result<()> {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 256];
         loop {
             match self.stdin.read(&mut buf) {
                 Ok(0) => {
+                    self.pending.clear();
                     out.push(OsEvent::Eof);
                     return Ok(());
                 }
                 Ok(n) => {
-                    decode_vt_batch(&buf[..n], out);
+                    self.pending.extend_from_slice(&buf[..n]);
+                    let consumed = decode_vt_stream(&self.pending, out);
+                    self.pending.drain(..consumed);
+                    // Discard runaway malformed escape sequences that never terminate.
+                    if self.pending.len() > 32 {
+                        self.pending.clear();
+                    }
                     return Ok(());
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -394,8 +403,9 @@ impl Drop for OsInput {
     }
 }
 
-/// Decode all complete VT key sequences from a single raw stdin read buffer.
-fn decode_vt_batch(buf: &[u8], out: &mut Vec<OsEvent>) {
+/// Decode all complete VT key and mouse sequences from `buf`, returning the
+/// number of leading bytes consumed (leaving any trailing partial CSI/X10/SS3 sequence).
+fn decode_vt_stream(buf: &[u8], out: &mut Vec<OsEvent>) -> usize {
     let mut i = 0usize;
     while i < buf.len() {
         match buf[i] {
@@ -404,18 +414,45 @@ fn decode_vt_batch(buf: &[u8], out: &mut Vec<OsEvent>) {
                     out.push(OsEvent::Key(Key::Escape));
                     i += 1;
                 } else if buf[i + 1] == b'[' {
-                    let mut end = i + 2;
-                    while end < buf.len() {
-                        let b = buf[end];
-                        end += 1;
-                        if (0x40..=0x7E).contains(&b) {
+                    if i + 2 == buf.len() {
+                        break;
+                    }
+                    if buf[i + 2] == b'M' {
+                        // Legacy X10/normal mouse report: ESC [ M <cb> <cx> <cy>
+                        if i + 6 > buf.len() {
+                            break;
+                        }
+                        if let Some(mouse) = decode_x10_mouse(buf[i + 3], buf[i + 4], buf[i + 5]) {
+                            out.push(OsEvent::Mouse(mouse));
+                        }
+                        i += 6;
+                    } else {
+                        let mut end = i + 2;
+                        let mut found_final = false;
+                        let mut aborted = false;
+                        while end < buf.len() {
+                            let b = buf[end];
+                            if b == 0x1B {
+                                aborted = true;
+                                break;
+                            }
+                            end += 1;
+                            if (0x40..=0x7E).contains(&b) {
+                                found_final = true;
+                                break;
+                            }
+                        }
+                        if found_final {
+                            if let Some(event) = decode_csi_event(&buf[i..end]) {
+                                out.push(event);
+                            }
+                            i = end;
+                        } else if aborted {
+                            i = end;
+                        } else {
                             break;
                         }
                     }
-                    if let Some(key) = decode_csi(&buf[i..end]) {
-                        out.push(OsEvent::Key(key));
-                    }
-                    i = end;
                 } else if buf[i + 1] == b'O' {
                     if i + 2 < buf.len() {
                         if let Some(key) = decode_ss3(buf[i + 2]) {
@@ -423,7 +460,7 @@ fn decode_vt_batch(buf: &[u8], out: &mut Vec<OsEvent>) {
                         }
                         i += 3;
                     } else {
-                        i += 2;
+                        break;
                     }
                 } else if buf[i + 1] == 0x1B {
                     out.push(OsEvent::Key(Key::Escape));
@@ -457,6 +494,50 @@ fn decode_vt_batch(buf: &[u8], out: &mut Vec<OsEvent>) {
                 i += 1;
             }
         }
+    }
+    i
+}
+
+fn decode_csi_event(seq: &[u8]) -> Option<OsEvent> {
+    if seq.starts_with(b"\x1b[<") {
+        decode_sgr_mouse(seq).map(OsEvent::Mouse)
+    } else {
+        decode_csi(seq).map(OsEvent::Key)
+    }
+}
+
+fn decode_sgr_mouse(seq: &[u8]) -> Option<MouseEvent> {
+    if *seq.last()? != b'M' {
+        return None;
+    }
+    let body = seq.strip_prefix(b"\x1b[<")?.strip_suffix(b"M")?;
+    let text = std::str::from_utf8(body).ok()?;
+    let mut parts = text.split(';');
+    let cb = parts.next()?.parse::<u16>().ok()?;
+    let cx = parts.next()?.parse::<usize>().ok()?;
+    let cy = parts.next()?.parse::<usize>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let col = cx.checked_sub(1)?;
+    let row = cy.checked_sub(1)?;
+    decode_mouse_button(cb, col, row)
+}
+
+fn decode_x10_mouse(cb_raw: u8, cx_raw: u8, cy_raw: u8) -> Option<MouseEvent> {
+    let cb = u16::from(cb_raw.checked_sub(32)?);
+    let col = usize::from(cx_raw.checked_sub(33)?);
+    let row = usize::from(cy_raw.checked_sub(33)?);
+    decode_mouse_button(cb, col, row)
+}
+
+fn decode_mouse_button(cb: u16, col: usize, row: usize) -> Option<MouseEvent> {
+    // Strip Shift (0x04), Alt/Meta (0x08), and Ctrl (0x10) modifier bits.
+    match cb & !0x1C {
+        0 => Some(MouseEvent::LeftDown { col, row }),
+        64 => Some(MouseEvent::ScrollUp { col, row }),
+        65 => Some(MouseEvent::ScrollDown { col, row }),
+        _ => None,
     }
 }
 
@@ -495,7 +576,7 @@ mod tests {
 
     fn decode(bytes: &[u8]) -> Vec<Key> {
         let mut events = Vec::new();
-        decode_vt_batch(bytes, &mut events);
+        let _ = decode_vt_stream(bytes, &mut events);
         events
             .into_iter()
             .filter_map(|e| match e {
@@ -503,6 +584,12 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<OsEvent> {
+        let mut events = Vec::new();
+        let _ = decode_vt_stream(bytes, &mut events);
+        events
     }
 
     #[test]
@@ -544,6 +631,120 @@ mod tests {
         // Alt-modified key is ignored without leaking Escape or trailing char.
         assert_eq!(decode(b"\x1bxp"), vec![Key::Char('p')]);
         assert_eq!(decode(b""), Vec::<Key>::new());
+    }
+
+    #[test]
+    fn decodes_sgr_and_x10_mouse_sequences_and_ignores_releases_and_other_buttons() {
+        // SGR left press + release (release is consumed silently), including large coordinates > 223.
+        assert_eq!(
+            decode_all(b"\x1b[<0;15;8M\x1b[<0;15;8m\x1b[<0;300;45M"),
+            vec![
+                OsEvent::Mouse(MouseEvent::LeftDown { col: 14, row: 7 }),
+                OsEvent::Mouse(MouseEvent::LeftDown { col: 299, row: 44 }),
+            ]
+        );
+
+        // SGR scroll wheel up/down and modifier-masked left click.
+        assert_eq!(
+            decode_all(b"\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<16;1;1M"),
+            vec![
+                OsEvent::Mouse(MouseEvent::ScrollUp { col: 9, row: 4 }),
+                OsEvent::Mouse(MouseEvent::ScrollDown { col: 9, row: 4 }),
+                OsEvent::Mouse(MouseEvent::LeftDown { col: 0, row: 0 }),
+            ]
+        );
+
+        // SGR right/middle buttons, drag motion, horizontal wheel, and malformed coords are ignored cleanly.
+        assert_eq!(
+            decode_all(
+                b"\x1b[<1;5;5M\x1b[<2;5;5M\x1b[<32;5;5M\x1b[<66;5;5M\x1b[<0;0;5M\x1b[<0;5;5;1Mq"
+            ),
+            vec![OsEvent::Key(Key::Char('q'))]
+        );
+
+        // Legacy X10 mouse click (coords include 'q' = 0x71 -> col 80) must NOT leak 'q' as Key::Char('q').
+        assert_eq!(
+            decode_all(&[
+                0x1B,
+                b'[',
+                b'M',
+                32,
+                b'q',
+                33 + 5,
+                0x1B,
+                b'[',
+                b'M',
+                35,
+                b'q',
+                38
+            ]),
+            vec![OsEvent::Mouse(MouseEvent::LeftDown { col: 80, row: 5 })]
+        );
+        // Legacy X10 scroll wheel up/down.
+        assert_eq!(
+            decode_all(&[
+                0x1B,
+                b'[',
+                b'M',
+                32 + 64,
+                33 + 2,
+                33 + 3,
+                0x1B,
+                b'[',
+                b'M',
+                32 + 65,
+                33 + 2,
+                33 + 3,
+            ]),
+            vec![
+                OsEvent::Mouse(MouseEvent::ScrollUp { col: 2, row: 3 }),
+                OsEvent::Mouse(MouseEvent::ScrollDown { col: 2, row: 3 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_decoder_preserves_split_mouse_sequences_across_reads() {
+        let mut pending = Vec::new();
+        let mut out = Vec::new();
+
+        // First chunk ends mid-SGR sequence.
+        pending.extend_from_slice(b"j\x1b[<0;42;");
+        let consumed = decode_vt_stream(&pending, &mut out);
+        pending.drain(..consumed);
+        assert_eq!(out, vec![OsEvent::Key(Key::Char('j'))]);
+        assert_eq!(pending, b"\x1b[<0;42;");
+
+        // Second chunk completes the SGR sequence and adds a trailing key.
+        out.clear();
+        pending.extend_from_slice(b"12Mq");
+        let consumed = decode_vt_stream(&pending, &mut out);
+        pending.drain(..consumed);
+        assert_eq!(
+            out,
+            vec![
+                OsEvent::Mouse(MouseEvent::LeftDown { col: 41, row: 11 }),
+                OsEvent::Key(Key::Char('q')),
+            ]
+        );
+        assert!(pending.is_empty());
+
+        // Split X10 mouse packet across two chunks.
+        out.clear();
+        pending.extend_from_slice(&[0x1B, b'[', b'M', 32]);
+        let consumed = decode_vt_stream(&pending, &mut out);
+        pending.drain(..consumed);
+        assert!(out.is_empty());
+        assert_eq!(pending.len(), 4);
+
+        pending.extend_from_slice(&[33 + 7, 33 + 9]);
+        let consumed = decode_vt_stream(&pending, &mut out);
+        pending.drain(..consumed);
+        assert_eq!(
+            out,
+            vec![OsEvent::Mouse(MouseEvent::LeftDown { col: 7, row: 9 })]
+        );
+        assert!(pending.is_empty());
     }
 
     static SYS_WAIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

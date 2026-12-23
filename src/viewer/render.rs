@@ -357,15 +357,12 @@ fn paint_hex_row(
     };
 
     let limit = inner.right();
-    let mut x = canvas.put_str(inner.x + layout.pad, y, limit, &off_str, off_style);
-    x += 1;
+    canvas.put_str(inner.x + layout.pad, y, limit, &off_str, off_style);
 
     for i in 0..layout.stride {
-        if i == 8 && layout.stride == 16 {
-            x += 1;
-        }
-        if i > 0 {
-            x += 1;
+        let x = layout.hex_byte_x(inner, i);
+        if x >= limit {
+            break;
         }
         let off = base + i;
         let rel = diff.relation_at(off);
@@ -380,18 +377,14 @@ fn paint_hex_row(
             None if is_cur => ('-', '-'),
             None => (' ', ' '),
         };
-        if x < limit {
-            canvas.set(x, y, hi, style);
-        }
+        canvas.set(x, y, hi, style);
         if x + 1 < limit {
             canvas.set(x + 1, y, lo, style);
         }
-        x += 2;
     }
 
-    x += layout.asc_sep;
-
     for i in 0..layout.stride {
+        let x = layout.ascii_byte_x(inner, i);
         if x >= limit {
             break;
         }
@@ -401,7 +394,6 @@ fn paint_hex_row(
         let byte = bytes.get(off).copied();
         let (ch, style) = ascii_byte_style(byte, rel, is_cur, is_left, row_bg);
         canvas.set(x, y, ch, style);
-        x += 1;
     }
 }
 
@@ -750,10 +742,10 @@ fn paint_inspector_card(
 fn paint_status_bar(canvas: &mut Canvas, layout: &Layout) {
     let badge = Span::bold(" ◆ bindelta ", FG_WHITE).with_bg(BG_BRAND_PILL);
     let full_hint = Span::new(
-        "  ↑/↓ row · ←/→ byte · PgUp/Dn · g/G · n/p hunk · q quit",
+        "  ↑/↓ row · ←/→ byte · click · PgUp/Dn · g/G · n/p hunk · q quit",
         FG_MUTED,
     );
-    let compact_hint = Span::new("  ↑↓ row · ←→ byte · n/p hunk · q quit", FG_MUTED);
+    let compact_hint = Span::new("  ↑↓ row · ←→ byte · click · n/p hunk · q quit", FG_MUTED);
 
     let full = [badge, full_hint];
     let compact = [badge, compact_hint];

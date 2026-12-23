@@ -11,6 +11,7 @@ use self::layout::Layout;
 pub enum Navigation {
     MoveBytes(isize),
     MoveRows(isize),
+    ScrollRows(isize),
     PageUp,
     PageDown,
     JumpStart,
@@ -83,6 +84,32 @@ impl Viewer {
                 let delta = rows.saturating_mul(layout.stride as isize);
                 self.move_cursor_by(delta);
             }
+            Navigation::ScrollRows(rows) => {
+                if layout.body_rows == 0 || self.diff.max_len() == 0 {
+                    return false;
+                }
+                let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
+                self.scroll_row = if rows < 0 {
+                    self.scroll_row.saturating_sub(rows.unsigned_abs())
+                } else {
+                    self.scroll_row
+                        .saturating_add(rows as usize)
+                        .min(max_scroll)
+                };
+
+                let stride = layout.stride.max(1);
+                let cursor_row = self.cursor / stride;
+                let max_visible_row = self.scroll_row + layout.body_rows - 1;
+                if cursor_row < self.scroll_row || cursor_row > max_visible_row {
+                    let target_row = cursor_row.clamp(self.scroll_row, max_visible_row);
+                    let byte_col = self.cursor % stride;
+                    let max_idx = self.diff.max_len().saturating_sub(1);
+                    self.cursor = target_row
+                        .saturating_mul(stride)
+                        .saturating_add(byte_col)
+                        .min(max_idx);
+                }
+            }
             Navigation::PageUp => {
                 let step = layout.body_rows.max(1).saturating_mul(layout.stride);
                 self.cursor = self.cursor.saturating_sub(step);
@@ -112,6 +139,45 @@ impl Viewer {
 
         self.clamp_scroll();
         (self.cursor, self.scroll_row) != prev
+    }
+
+    /// Select the byte rendered at 0-based viewport cell `(col, row)`, if any.
+    ///
+    /// Returns `true` when the cursor moved to a new byte offset.
+    pub fn click(&mut self, col: usize, row: usize) -> bool {
+        let Some(offset) = self.byte_offset_at(col, row) else {
+            return false;
+        };
+        if offset == self.cursor {
+            return false;
+        }
+        self.cursor = offset;
+        self.clamp_scroll();
+        true
+    }
+
+    /// Resolve a 0-based viewport cell `(col, row)` to its byte offset if it lies on
+    /// a rendered hex or ASCII byte in either pane.
+    fn byte_offset_at(&self, col: usize, row: usize) -> Option<usize> {
+        let layout = self.layout();
+        if layout.body_rows == 0 || self.diff.max_len() == 0 {
+            return None;
+        }
+
+        let (pane, bytes_len) = if layout.left_pane.contains(col, row) {
+            (layout.left_pane, self.diff.left.bytes.len())
+        } else if layout.right_pane.contains(col, row) {
+            (layout.right_pane, self.diff.right.bytes.len())
+        } else {
+            return None;
+        };
+
+        let vis_row = layout.data_row_at_y(pane, row)?;
+        let byte_col = layout.byte_col_at_x(pane.inner(), col)?;
+        let offset = (self.scroll_row + vis_row)
+            .checked_mul(layout.stride)?
+            .checked_add(byte_col)?;
+        (offset < bytes_len).then_some(offset)
     }
 
     /// Render a complete static ANSI frame for the current state and viewport.
@@ -537,5 +603,181 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clicking_rendered_hex_and_ascii_bytes_moves_cursor_accurately_across_layouts() {
+        // Distinct bytes so every cell's rendered text can be cross-checked against hit-testing.
+        let left: Vec<u8> = (0..512usize).map(|i| (i % 256) as u8).collect();
+        let right: Vec<u8> = (0..512usize).map(|i| ((i + 1) % 256) as u8).collect();
+        let report = DiffReport::compute(
+            FileData::from_bytes("left.bin", left.clone()),
+            FileData::from_bytes("right.bin", right.clone()),
+        );
+
+        // Cover narrow 8B/row, tight 8B/row, comfy 8B/row, tight 16B/row, and comfy 16B/row.
+        for &(w, h) in &[(60, 20), (80, 24), (100, 24), (148, 28), (170, 28)] {
+            let mut viewer = Viewer::new(report.clone(), w, h);
+            // Scroll down 2 rows so non-zero scroll_row is exercised too.
+            assert!(viewer.navigate(Navigation::ScrollRows(2)));
+            let layout = viewer.layout();
+            let frame = strip_ansi(&viewer.render_frame());
+            let grid: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
+
+            for (pane, bytes) in [(layout.left_pane, &left), (layout.right_pane, &right)] {
+                let inner = pane.inner();
+                for vis_row in 0..layout.body_rows {
+                    let y = inner.y + 1 + vis_row;
+                    let base = (viewer.scroll_row() + vis_row) * layout.stride;
+                    if base >= bytes.len() {
+                        continue;
+                    }
+
+                    for byte_col in 0..layout.stride {
+                        let expected_off = base + byte_col;
+                        if expected_off >= bytes.len() {
+                            continue;
+                        }
+                        let byte = bytes[expected_off];
+                        let hex = format!("{byte:02X}");
+                        let hi_x = layout.hex_byte_x(inner, byte_col);
+                        let lo_x = hi_x + 1;
+                        let asc_x = layout.ascii_byte_x(inner, byte_col);
+
+                        if hi_x < inner.right() {
+                            assert_eq!(grid[y][hi_x], hex.chars().next().unwrap());
+                            assert_eq!(viewer.byte_offset_at(hi_x, y), Some(expected_off));
+                            // Clicking moves cursor (or returns false if already selected).
+                            let changed = viewer.click(hi_x, y);
+                            assert_eq!(viewer.cursor(), expected_off);
+                            assert!(
+                                !viewer.click(hi_x, y),
+                                "re-clicking cursor should not dirty"
+                            );
+                            let _ = changed;
+                        }
+                        if lo_x < inner.right() {
+                            assert_eq!(grid[y][lo_x], hex.chars().nth(1).unwrap());
+                            assert_eq!(viewer.byte_offset_at(lo_x, y), Some(expected_off));
+                        }
+                        if asc_x < inner.right() {
+                            let expected_ch = if crate::diff::is_printable_ascii(byte) {
+                                byte as char
+                            } else {
+                                '.'
+                            };
+                            assert_eq!(grid[y][asc_x], expected_ch);
+                            assert_eq!(viewer.byte_offset_at(asc_x, y), Some(expected_off));
+                        }
+                    }
+
+                    // Clicking inter-byte spaces, mid-gap, offset column, borders, and gutter yields None.
+                    assert_eq!(viewer.byte_offset_at(pane.x, y), None);
+                    assert_eq!(viewer.byte_offset_at(pane.right() - 1, y), None);
+                    assert_eq!(viewer.byte_offset_at(inner.x + layout.pad, y), None);
+                    let space_after_0 = layout.hex_byte_x(inner, 0) + 2;
+                    assert_eq!(viewer.byte_offset_at(space_after_0, y), None);
+                    if layout.stride == 16 {
+                        let mid_gap_1 = layout.hex_byte_x(inner, 7) + 2;
+                        let mid_gap_2 = layout.hex_byte_x(inner, 7) + 3;
+                        assert_eq!(viewer.byte_offset_at(mid_gap_1, y), None);
+                        assert_eq!(viewer.byte_offset_at(mid_gap_2, y), None);
+                    }
+                }
+
+                // Header row, top border, and bottom border are not clickable bytes.
+                assert_eq!(
+                    viewer.byte_offset_at(layout.hex_byte_x(inner, 0), inner.y),
+                    None
+                );
+                assert_eq!(
+                    viewer.byte_offset_at(layout.hex_byte_x(inner, 0), pane.y),
+                    None
+                );
+                assert_eq!(
+                    viewer.byte_offset_at(layout.hex_byte_x(inner, 0), pane.bottom() - 1),
+                    None
+                );
+            }
+
+            // Summary, gutter, inspector, status bar, and out-of-bounds clicks are ignored.
+            let prev = viewer.cursor();
+            assert!(!viewer.click(5, 0));
+            assert!(!viewer.click(layout.gutter.x, layout.gutter.y + 2));
+            assert!(!viewer.click(5, h - 1));
+            assert!(!viewer.click(w + 10, h + 10));
+            assert_eq!(viewer.cursor(), prev);
+        }
+    }
+
+    #[test]
+    fn clicking_respects_eof_boundaries_and_empty_files() {
+        // Left has 10 bytes, right has 24 bytes (asymmetric EOF).
+        let report = DiffReport::compute(
+            FileData::from_bytes("short.bin", vec![0x41; 10]),
+            FileData::from_bytes("long.bin", vec![0x42; 24]),
+        );
+        let mut viewer = Viewer::new(report, 160, 24);
+        let layout = viewer.layout();
+        assert_eq!(layout.stride, 16);
+
+        let left_inner = layout.left_pane.inner();
+        let right_inner = layout.right_pane.inner();
+        let row0_y = left_inner.y + 1;
+        let row1_y = left_inner.y + 2;
+        let row2_y = left_inner.y + 3; // '~' past max_len
+
+        // Offset 12 exists in right pane (row 0, col 12) but is past EOF in left pane.
+        assert!(!viewer.click(layout.hex_byte_x(left_inner, 12), row0_y));
+        assert!(viewer.click(layout.hex_byte_x(right_inner, 12), row0_y));
+        assert_eq!(viewer.cursor(), 12);
+
+        // Offset 18 is on row 1 (<EOF> in left pane, present in right pane).
+        assert!(!viewer.click(layout.hex_byte_x(left_inner, 2), row1_y));
+        assert!(viewer.click(layout.ascii_byte_x(right_inner, 2), row1_y));
+        assert_eq!(viewer.cursor(), 18);
+
+        // Trailing '~' row and past-EOF slots in right pane are ignored.
+        assert!(!viewer.click(layout.hex_byte_x(right_inner, 10), row1_y));
+        assert!(!viewer.click(layout.hex_byte_x(right_inner, 0), row2_y));
+
+        // Empty files ignore clicks safely.
+        let empty = DiffReport::compute(
+            FileData::from_bytes("a.bin", Vec::new()),
+            FileData::from_bytes("b.bin", Vec::new()),
+        );
+        let mut empty_viewer = Viewer::new(empty, 120, 24);
+        assert!(!empty_viewer.click(20, 6));
+        assert_eq!(empty_viewer.cursor(), 0);
+    }
+
+    #[test]
+    fn scroll_rows_shifts_viewport_and_clamps_cursor_into_view() {
+        let mut viewer = Viewer::new(sample_report(), 120, 20);
+        // Cursor starts at offset 4 (row 0, col 4).
+        let layout = viewer.layout();
+        assert_eq!(viewer.cursor(), 4);
+        assert_eq!(viewer.scroll_row(), 0);
+
+        // Scrolling up at top is a no-op.
+        assert!(!viewer.navigate(Navigation::ScrollRows(-3)));
+
+        // Scrolling down 3 rows shifts viewport and pulls cursor down to row 3, preserving col 4.
+        assert!(viewer.navigate(Navigation::ScrollRows(3)));
+        assert_eq!(viewer.scroll_row(), 3);
+        assert_eq!(viewer.cursor(), 3 * layout.stride + 4);
+
+        // Move cursor into the middle of the viewport, then scroll down 1 row: cursor stays put.
+        assert!(viewer.navigate(Navigation::MoveRows(2)));
+        let mid_cursor = viewer.cursor();
+        assert!(viewer.navigate(Navigation::ScrollRows(1)));
+        assert_eq!(viewer.scroll_row(), 4);
+        assert_eq!(viewer.cursor(), mid_cursor);
+
+        // Scrolling past bottom clamps to max_scroll, and further downward scrolling is a no-op.
+        assert!(viewer.navigate(Navigation::ScrollRows(1000)));
+        let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
+        assert_eq!(viewer.scroll_row(), max_scroll);
+        assert!(!viewer.navigate(Navigation::ScrollRows(3)));
     }
 }

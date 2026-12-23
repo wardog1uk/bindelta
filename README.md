@@ -99,10 +99,12 @@ When run in an interactive terminal, `bindelta` opens its full-screen viewer and
 
 ## Keybindings
 
-| Action                            | Keys                                                                                             |
+| Action                            | Keys / Mouse                                                                                     |
 | :-------------------------------- | :----------------------------------------------------------------------------------------------- |
 | Move cursor up / down one row     | <kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>k</kbd> / <kbd>j</kbd>                                       |
 | Move cursor left / right one byte | <kbd>←</kbd> / <kbd>→</kbd> or <kbd>h</kbd> / <kbd>l</kbd>                                       |
+| Select a byte directly            | Left-click any hex or ASCII byte in either pane                                                  |
+| Scroll viewport up / down         | Mouse scroll wheel                                                                               |
 | Scroll up / down one page         | <kbd>PgUp</kbd> / <kbd>PgDn</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd> |
 | Jump to start / end of file       | <kbd>g</kbd> / <kbd>Home</kbd> and <kbd>G</kbd> / <kbd>End</kbd>                                 |
 | Jump to next / previous diff hunk | <kbd>n</kbd> / <kbd>Tab</kbd> and <kbd>p</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd>                 |

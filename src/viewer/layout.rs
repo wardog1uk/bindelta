@@ -31,6 +31,10 @@ impl Rect {
         self.y + self.h
     }
 
+    pub const fn contains(self, x: usize, y: usize) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
     /// Interior rectangle inset by a 1-cell border on every edge.
     pub const fn inner(self) -> Self {
         if self.w <= 2 || self.h <= 2 {
@@ -180,11 +184,78 @@ impl Layout {
             wide_inspector_bits: width >= 134,
         }
     }
+
+    /// X coordinate of the first hex digit for `byte_col` (`0..self.stride`) inside `inner`.
+    pub(super) fn hex_byte_x(&self, inner: Rect, byte_col: usize) -> usize {
+        let hex_start = inner.x + self.pad + self.offset_digits + 1;
+        let mid_gap = usize::from(self.stride == 16 && byte_col >= 8);
+        hex_start + byte_col * 3 + mid_gap
+    }
+
+    /// X coordinate of the ASCII character for `byte_col` (`0..self.stride`) inside `inner`.
+    pub(super) fn ascii_byte_x(&self, inner: Rect, byte_col: usize) -> usize {
+        let hex_start = inner.x + self.pad + self.offset_digits + 1;
+        let ascii_start = hex_start + hex_area_width(self.stride) + self.asc_sep;
+        ascii_start + byte_col
+    }
+
+    /// Visible data row index (`0..self.body_rows`) at viewport row `y` within `pane`.
+    pub(super) fn data_row_at_y(&self, pane: Rect, y: usize) -> Option<usize> {
+        let inner = pane.inner();
+        if inner.is_empty() || self.body_rows == 0 {
+            return None;
+        }
+        // `inner.y` is the hex column header; data rows start on `inner.y + 1`.
+        let data_y = inner.y + 1;
+        if y >= data_y && y < data_y + self.body_rows && y < inner.bottom() {
+            Some(y - data_y)
+        } else {
+            None
+        }
+    }
+
+    /// Byte column (`0..self.stride`) at viewport column `x` within a pane's `inner` rectangle,
+    /// matching either hex nibble or the corresponding ASCII cell.
+    pub(super) fn byte_col_at_x(&self, inner: Rect, x: usize) -> Option<usize> {
+        if inner.is_empty() || x < inner.x || x >= inner.right() {
+            return None;
+        }
+
+        let hex_start = inner.x + self.pad + self.offset_digits + 1;
+        let hex_w = hex_area_width(self.stride);
+
+        if x >= hex_start && x < hex_start + hex_w {
+            let rel = x - hex_start;
+            if self.stride == 16 {
+                if rel < 23 {
+                    return (rel % 3 < 2).then_some(rel / 3);
+                }
+                if rel >= 25 {
+                    let adj = rel - 25;
+                    return (adj % 3 < 2).then_some(8 + adj / 3);
+                }
+                return None;
+            }
+            return (rel % 3 < 2).then_some(rel / 3);
+        }
+
+        let ascii_start = hex_start + hex_w + self.asc_sep;
+        if x >= ascii_start && x < ascii_start + self.stride {
+            return Some(x - ascii_start);
+        }
+
+        None
+    }
+}
+
+/// Width in cells of the hex byte columns for a given `stride`.
+const fn hex_area_width(stride: usize) -> usize {
+    if stride == 16 { 48 } else { 23 }
 }
 
 /// Tight single-pane box width and combined dual-pane width for a given `stride`.
 const fn pane_widths(offset_digits: usize, stride: usize) -> (usize, usize) {
-    let hex_w = if stride == 16 { 48 } else { 23 };
+    let hex_w = hex_area_width(stride);
     let box_w = (offset_digits + 1 + hex_w + 1 + stride) + 2;
     (box_w, box_w * 2 + 1)
 }
@@ -192,7 +263,7 @@ const fn pane_widths(offset_digits: usize, stride: usize) -> (usize, usize) {
 /// Comfortable single-pane box width (with lead padding and wider ASCII/gutter spacing)
 /// and combined dual-pane width for a given `stride`.
 const fn comfy_pane_widths(offset_digits: usize, stride: usize) -> (usize, usize) {
-    let hex_w = if stride == 16 { 48 } else { 23 };
+    let hex_w = hex_area_width(stride);
     let box_w = (offset_digits + 1 + hex_w + 2 + stride + 2) + 2;
     (box_w, box_w * 2 + 3)
 }

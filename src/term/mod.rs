@@ -14,8 +14,17 @@ use std::io::{self, Write as _};
 
 use crate::viewer::{Navigation, Viewer};
 
+#[cfg(not(windows))]
+const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
+#[cfg(windows)]
 const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
+
+#[cfg(not(windows))]
+const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m";
+#[cfg(windows)]
 const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m";
+
+const MOUSE_SCROLL_ROWS: isize = 3;
 
 /// Platform-normalized keystroke emitted by a **Terminal** adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +44,22 @@ pub enum Key {
     End,
 }
 
+/// Platform-normalized mouse action emitted by a **Terminal** adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEvent {
+    /// Primary (left) button press at 0-based viewport cell `(col, row)`.
+    LeftDown { col: usize, row: usize },
+    /// Vertical scroll wheel up at 0-based viewport cell `(col, row)`.
+    ScrollUp { col: usize, row: usize },
+    /// Vertical scroll wheel down at 0-based viewport cell `(col, row)`.
+    ScrollDown { col: usize, row: usize },
+}
+
 /// Normalized input or viewport event delivered across the **Terminal** seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalEvent {
     Key(Key),
+    Mouse(MouseEvent),
     Resize(usize, usize),
     Eof,
 }
@@ -47,6 +68,7 @@ pub enum TerminalEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OsEvent {
     Key(Key),
+    Mouse(MouseEvent),
     CheckResize,
     Eof,
 }
@@ -134,6 +156,7 @@ fn translate_os_events(
     for &event in raw {
         match event {
             OsEvent::Key(key) => out.push(TerminalEvent::Key(key)),
+            OsEvent::Mouse(mouse) => out.push(TerminalEvent::Mouse(mouse)),
             OsEvent::Eof => out.push(TerminalEvent::Eof),
             OsEvent::CheckResize => {
                 let next = query_size();
@@ -191,6 +214,17 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
                         dirty |= viewer.navigate(nav);
                     }
                     None => {}
+                },
+                TerminalEvent::Mouse(mouse) => match mouse {
+                    MouseEvent::LeftDown { col, row } => {
+                        dirty |= viewer.click(col, row);
+                    }
+                    MouseEvent::ScrollUp { .. } => {
+                        dirty |= viewer.navigate(Navigation::ScrollRows(-MOUSE_SCROLL_ROWS));
+                    }
+                    MouseEvent::ScrollDown { .. } => {
+                        dirty |= viewer.navigate(Navigation::ScrollRows(MOUSE_SCROLL_ROWS));
+                    }
                 },
             }
         }
@@ -678,6 +712,7 @@ mod tests {
         translate_os_events(
             &[
                 OsEvent::Key(Key::Right),
+                OsEvent::Mouse(MouseEvent::LeftDown { col: 10, row: 6 }),
                 OsEvent::CheckResize,
                 OsEvent::CheckResize,
                 OsEvent::Key(Key::Down),
@@ -692,6 +727,7 @@ mod tests {
             out,
             vec![
                 TerminalEvent::Key(Key::Right),
+                TerminalEvent::Mouse(MouseEvent::LeftDown { col: 10, row: 6 }),
                 TerminalEvent::Resize(100, 28),
                 TerminalEvent::Key(Key::Down),
                 TerminalEvent::Resize(90, 24),
@@ -699,5 +735,80 @@ mod tests {
             ]
         );
         assert_eq!(last_size, (90, 24));
+    }
+
+    #[test]
+    fn session_handles_mouse_clicks_and_scroll_wheel_with_partial_redraws() {
+        let mut viewer = sample_viewer();
+        // Find a clickable hex byte on row 0 (offset 0) in the left pane from a rendered frame.
+        let frame = viewer.render_frame();
+        let (target_col, target_row) = frame
+            .split('\n')
+            .enumerate()
+            .find_map(|(row, line)| {
+                let mut plain = String::new();
+                let mut chars = line.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\x1b' && chars.peek() == Some(&'[') {
+                        chars.next();
+                        for esc in chars.by_ref() {
+                            if ('@'..='~').contains(&esc) {
+                                break;
+                            }
+                        }
+                    } else {
+                        plain.push(c);
+                    }
+                }
+                let idx = plain.find("0000 ")?;
+                let col = plain[..idx].chars().count() + 5; // first hex byte ("41")
+                Some((col, row))
+            })
+            .expect("first hex byte cell");
+
+        let mut fake = FakeTerminal::new(
+            (120, 24),
+            [
+                // Clicking non-byte summary border emits no redraw.
+                vec![TerminalEvent::Mouse(MouseEvent::LeftDown {
+                    col: 0,
+                    row: 0,
+                })],
+                // Clicking byte 0 moves cursor from 4 -> 0 with a partial redraw.
+                vec![TerminalEvent::Mouse(MouseEvent::LeftDown {
+                    col: target_col,
+                    row: target_row,
+                })],
+                // Re-clicking already selected byte 0 emits no redraw.
+                vec![TerminalEvent::Mouse(MouseEvent::LeftDown {
+                    col: target_col,
+                    row: target_row,
+                })],
+                // Scrolling down shifts viewport and updates cursor.
+                vec![TerminalEvent::Mouse(MouseEvent::ScrollDown {
+                    col: target_col,
+                    row: target_row,
+                })],
+                // Scrolling back up returns viewport to top.
+                vec![TerminalEvent::Mouse(MouseEvent::ScrollUp {
+                    col: target_col,
+                    row: target_row,
+                })],
+                vec![TerminalEvent::Key(Key::Char('q'))],
+            ],
+        );
+
+        run_session_with(&mut fake, &mut viewer).unwrap();
+
+        // Writes: ANSI_ENTER, initial frame, click redraw, scroll-down redraw, scroll-up redraw, ANSI_EXIT.
+        assert_eq!(fake.writes.len(), 6);
+        assert!(!fake.writes[2].contains("\x1b[2J"));
+        assert!(fake.writes[2].contains("@0x0000"));
+        assert_eq!(fake.writes[5].as_bytes(), ANSI_EXIT);
+        #[cfg(not(windows))]
+        {
+            assert!(fake.writes[0].contains("\x1b[?1000h\x1b[?1006h"));
+            assert!(fake.writes[5].contains("\x1b[?1006l\x1b[?1000l"));
+        }
     }
 }

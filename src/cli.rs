@@ -36,6 +36,8 @@ Examples:
 Keybindings:
   ↑/↓, k/j             Move cursor by row
   ←/→, h/l             Move cursor by 1 byte
+  Click                Select a byte in either hex or ASCII pane
+  Scroll wheel         Scroll viewport up or down
   PgUp/PgDn, Ctrl+U/D  Scroll by page
   g/Home, G/End        Jump to start or end of file
   n/Tab, p/Shift+Tab   Jump to next or previous diff hunk

@@ -1,8 +1,9 @@
+use std::cmp::Ordering;
 use std::ffi::c_void;
 use std::io;
 use std::mem::zeroed;
 
-use super::{Key, OsEvent};
+use super::{Key, MouseEvent, OsEvent};
 
 type Handle = *mut c_void;
 
@@ -11,6 +12,7 @@ const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
 const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // -12
 
 const ENABLE_WINDOW_INPUT: u32 = 0x0008;
+const ENABLE_MOUSE_INPUT: u32 = 0x0010;
 const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
 const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
 const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
@@ -20,7 +22,12 @@ const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 const KEY_EVENT: u16 = 0x0001;
+const MOUSE_EVENT: u16 = 0x0002;
 const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
+
+const FROM_LEFT_1ST_BUTTON_PRESSED: u32 = 0x0001;
+const DOUBLE_CLICK: u32 = 0x0002;
+const MOUSE_WHEELED: u32 = 0x0004;
 
 const RIGHT_ALT_PRESSED: u32 = 0x0001;
 const LEFT_ALT_PRESSED: u32 = 0x0002;
@@ -189,6 +196,52 @@ pub(super) fn query_os_size() -> Option<(usize, usize)> {
     None
 }
 
+/// Query the visible console window origin `(left, top)` for translating buffer mouse coordinates.
+fn query_window_origin(stdout_handle: Handle) -> (i16, i16) {
+    // SAFETY: `ConsoleScreenBufferInfo` is a plain C struct safe to zero-initialize.
+    let mut info: ConsoleScreenBufferInfo = unsafe { zeroed() };
+    // SAFETY: `stdout_handle` is a valid console output handle and `info` is initialized.
+    if unsafe { GetConsoleScreenBufferInfo(stdout_handle, &mut info) } != 0 {
+        (info.sr_window.left, info.sr_window.top)
+    } else {
+        (0, 0)
+    }
+}
+
+fn decode_mouse_event(
+    mouse: &MouseEventRecord,
+    origin: (i16, i16),
+    prev_buttons: &mut u32,
+) -> Option<MouseEvent> {
+    let col = i32::from(mouse.dw_mouse_position.x) - i32::from(origin.0);
+    let row = i32::from(mouse.dw_mouse_position.y) - i32::from(origin.1);
+    let coords = usize::try_from(col).ok().zip(usize::try_from(row).ok());
+
+    if mouse.dw_event_flags == MOUSE_WHEELED {
+        let (col, row) = coords?;
+        let delta = (mouse.dw_button_state >> 16) as i16;
+        return match delta.cmp(&0) {
+            Ordering::Greater => Some(MouseEvent::ScrollUp { col, row }),
+            Ordering::Less => Some(MouseEvent::ScrollDown { col, row }),
+            Ordering::Equal => None,
+        };
+    }
+
+    let prev = *prev_buttons;
+    *prev_buttons = mouse.dw_button_state;
+
+    if mouse.dw_event_flags == 0 || mouse.dw_event_flags == DOUBLE_CLICK {
+        let left_now = (mouse.dw_button_state & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+        let left_was = (prev & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+        if left_now && !left_was {
+            let (col, row) = coords?;
+            return Some(MouseEvent::LeftDown { col, row });
+        }
+    }
+
+    None
+}
+
 fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
     if key.b_key_down == 0 {
         return None;
@@ -249,6 +302,7 @@ pub(super) struct OsInput {
     saved_in_mode: u32,
     saved_out_mode: u32,
     saved_output_cp: Option<u32>,
+    prev_mouse_buttons: u32,
 }
 
 impl OsInput {
@@ -278,13 +332,14 @@ impl OsInput {
             saved_in_mode,
             saved_out_mode,
             saved_output_cp,
+            prev_mouse_buttons: 0,
         };
 
         let out_mode =
             saved_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
         set_console_mode(stdout_handle, out_mode)?;
 
-        let in_mode = ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
+        let in_mode = ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
         set_console_mode(stdin_handle, in_mode)?;
 
         Ok(input)
@@ -339,6 +394,16 @@ impl OsInput {
                             for _ in 0..repeats {
                                 out.push(OsEvent::Key(decoded));
                             }
+                        }
+                    }
+                    MOUSE_EVENT => {
+                        // SAFETY: `event_type == MOUSE_EVENT` selects the `mouse_event` union field.
+                        let mouse = unsafe { record.event.mouse_event };
+                        let origin = query_window_origin(self.stdout_handle);
+                        if let Some(decoded) =
+                            decode_mouse_event(&mouse, origin, &mut self.prev_mouse_buttons)
+                        {
+                            out.push(OsEvent::Mouse(decoded));
                         }
                     }
                     WINDOW_BUFFER_SIZE_EVENT => {
@@ -469,6 +534,101 @@ mod tests {
         assert_eq!(
             decode_key_event(&make_key(true, 0x47, u16::from(b'G'), SHIFT_PRESSED)),
             Some(Key::Char('G'))
+        );
+    }
+
+    #[test]
+    fn win32_mouse_decoder_handles_clicks_double_clicks_wheel_and_origin() {
+        const MOUSE_MOVED: u32 = 0x0001;
+        const RIGHTMOST_BUTTON_PRESSED: u32 = 0x0002;
+
+        let make_mouse = |x: i16, y: i16, buttons: u32, flags: u32| MouseEventRecord {
+            dw_mouse_position: Coord { x, y },
+            dw_button_state: buttons,
+            dw_control_key_state: 0,
+            dw_event_flags: flags,
+        };
+
+        let mut prev = 0u32;
+
+        // Left press triggers LeftDown; pressing right while left is held does not re-trigger.
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(12, 7, FROM_LEFT_1ST_BUTTON_PRESSED, 0),
+                (0, 0),
+                &mut prev
+            ),
+            Some(MouseEvent::LeftDown { col: 12, row: 7 })
+        );
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(
+                    12,
+                    7,
+                    FROM_LEFT_1ST_BUTTON_PRESSED | RIGHTMOST_BUTTON_PRESSED,
+                    0
+                ),
+                (0, 0),
+                &mut prev
+            ),
+            None
+        );
+        // Dragging while held is ignored.
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(15, 7, FROM_LEFT_1ST_BUTTON_PRESSED, MOUSE_MOVED),
+                (0, 0),
+                &mut prev
+            ),
+            None
+        );
+        // Release resets button state without emitting an event.
+        assert_eq!(
+            decode_mouse_event(&make_mouse(15, 7, 0, 0), (0, 0), &mut prev),
+            None
+        );
+        // Double click after release registers cleanly, subtracting window origin.
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(20, 10, FROM_LEFT_1ST_BUTTON_PRESSED, DOUBLE_CLICK),
+                (5, 3),
+                &mut prev
+            ),
+            Some(MouseEvent::LeftDown { col: 15, row: 7 })
+        );
+        assert_eq!(
+            decode_mouse_event(&make_mouse(20, 10, 0, 0), (5, 3), &mut prev),
+            None
+        );
+
+        // Vertical scroll wheel up/down does not corrupt button tracking.
+        let wheel_up = u32::from(120i16 as u16) << 16;
+        let wheel_down = u32::from((-120i16) as u16) << 16;
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(10, 6, wheel_up, MOUSE_WHEELED),
+                (0, 0),
+                &mut prev
+            ),
+            Some(MouseEvent::ScrollUp { col: 10, row: 6 })
+        );
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(10, 6, wheel_down, MOUSE_WHEELED),
+                (0, 0),
+                &mut prev
+            ),
+            Some(MouseEvent::ScrollDown { col: 10, row: 6 })
+        );
+
+        // Coordinates above/left of window origin are ignored safely.
+        assert_eq!(
+            decode_mouse_event(
+                &make_mouse(2, 1, FROM_LEFT_1ST_BUTTON_PRESSED, 0),
+                (5, 3),
+                &mut prev
+            ),
+            None
         );
     }
 }
