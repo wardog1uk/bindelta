@@ -14,6 +14,8 @@ pub(super) const BG_LEFT_TINT: Color = Color(52, 27, 38); // #341B26
 pub(super) const BG_RIGHT_TINT: Color = Color(25, 48, 38); // #193026
 pub(super) const BG_CURSOR_EQ: Color = Color(125, 207, 255); // #7DCFFF
 pub(super) const BG_CURSOR_DIFF: Color = Color(247, 198, 99); // #F7C663
+pub(super) const BG_MATCH: Color = Color(44, 38, 74); // #2C264A
+pub(super) const BG_MATCH_ACTIVE: Color = Color(74, 58, 128); // #4A3A80
 pub(super) const BG_STATUS_BAR: Color = Color(11, 13, 20); // #0B0D14
 pub(super) const BG_BRAND_PILL: Color = Color(59, 91, 219); // #3B5BDB
 

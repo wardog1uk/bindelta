@@ -474,12 +474,32 @@ fn decode_vt_stream(buf: &[u8], out: &mut Vec<OsEvent>) -> usize {
                 out.push(OsEvent::Key(Key::Tab));
                 i += 1;
             }
+            b'\r' | b'\n' => {
+                out.push(OsEvent::Key(Key::Enter));
+                i += 1;
+            }
+            0x7F | 0x08 => {
+                out.push(OsEvent::Key(Key::Backspace));
+                i += 1;
+            }
             0x03 => {
                 out.push(OsEvent::Key(Key::Ctrl('c')));
                 i += 1;
             }
             0x04 => {
                 out.push(OsEvent::Key(Key::Ctrl('d')));
+                i += 1;
+            }
+            0x06 => {
+                out.push(OsEvent::Key(Key::Ctrl('f')));
+                i += 1;
+            }
+            0x0E => {
+                out.push(OsEvent::Key(Key::Ctrl('n')));
+                i += 1;
+            }
+            0x10 => {
+                out.push(OsEvent::Key(Key::Ctrl('p')));
                 i += 1;
             }
             0x15 => {
@@ -490,6 +510,30 @@ fn decode_vt_stream(buf: &[u8], out: &mut Vec<OsEvent>) -> usize {
                 out.push(OsEvent::Key(Key::Char(b as char)));
                 i += 1;
             }
+            b if b >= 0x80 => match std::str::from_utf8(&buf[i..]) {
+                Ok(s) => {
+                    let ch = s.chars().next().unwrap();
+                    if !ch.is_control() {
+                        out.push(OsEvent::Key(Key::Char(ch)));
+                    }
+                    i += ch.len_utf8();
+                }
+                Err(err) => {
+                    if err.valid_up_to() > 0 {
+                        let valid = std::str::from_utf8(&buf[i..i + err.valid_up_to()]).unwrap();
+                        let ch = valid.chars().next().unwrap();
+                        if !ch.is_control() {
+                            out.push(OsEvent::Key(Key::Char(ch)));
+                        }
+                        i += ch.len_utf8();
+                    } else if err.error_len().is_none() {
+                        // Incomplete trailing UTF-8 sequence: wait for the next read.
+                        break;
+                    } else {
+                        i += err.error_len().unwrap_or(1);
+                    }
+                }
+            },
             _ => {
                 i += 1;
             }
@@ -549,6 +593,7 @@ fn decode_csi(seq: &[u8]) -> Option<Key> {
         b"\x1b[D" => Some(Key::Left),
         b"\x1b[5~" => Some(Key::PageUp),
         b"\x1b[6~" => Some(Key::PageDown),
+        b"\x1b[3~" => Some(Key::Delete),
         b"\x1b[H" | b"\x1b[1~" => Some(Key::Home),
         b"\x1b[F" | b"\x1b[4~" => Some(Key::End),
         b"\x1b[Z" => Some(Key::BackTab),
@@ -614,6 +659,41 @@ mod tests {
         assert_eq!(decode(b"\x1b[F"), vec![Key::End]);
         assert_eq!(decode(b"\x1b[4~"), vec![Key::End]);
         assert_eq!(decode(b"\x1bOF"), vec![Key::End]);
+
+        assert_eq!(decode(b"\r\n"), vec![Key::Enter, Key::Enter]);
+        assert_eq!(decode(&[0x7F, 0x08]), vec![Key::Backspace, Key::Backspace]);
+        assert_eq!(decode(b"\x1b[3~"), vec![Key::Delete]);
+        assert_eq!(
+            decode(&[0x06, 0x0E, 0x10]),
+            vec![Key::Ctrl('f'), Key::Ctrl('n'), Key::Ctrl('p')]
+        );
+        // UTF-8 multi-byte characters decode cleanly and invalid bytes are skipped.
+        assert_eq!(
+            decode(b"/caf\xC3\xA9\xFF!"),
+            vec![
+                Key::Char('/'),
+                Key::Char('c'),
+                Key::Char('a'),
+                Key::Char('f'),
+                Key::Char('é'),
+                Key::Char('!'),
+            ]
+        );
+
+        // Split UTF-8 sequence across two chunks stays buffered until completed.
+        let mut pending = b"a\xC3".to_vec();
+        let mut out = Vec::new();
+        let consumed = decode_vt_stream(&pending, &mut out);
+        pending.drain(..consumed);
+        assert_eq!(out, vec![OsEvent::Key(Key::Char('a'))]);
+        assert_eq!(pending, vec![0xC3]);
+
+        out.clear();
+        pending.push(0xA9);
+        let consumed = decode_vt_stream(&pending, &mut out);
+        pending.drain(..consumed);
+        assert_eq!(out, vec![OsEvent::Key(Key::Char('é'))]);
+        assert!(pending.is_empty());
     }
 
     #[test]

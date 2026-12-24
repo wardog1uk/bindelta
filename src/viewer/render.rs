@@ -1,13 +1,13 @@
-use crate::diff::{ByteRelation, HunkKind, OffsetInspection, is_printable_ascii};
+use crate::diff::{ByteRelation, HunkKind, OffsetInspection, SearchScope, is_printable_ascii};
 
-use super::Viewer;
 use super::canvas::{
-    BG_BRAND_PILL, BG_CANVAS, BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT,
-    BG_RIGHT_TINT, BG_STATUS_BAR, BG_SURFACE, BoxSpec, Canvas, Color, FG_BORDER, FG_BORDER_ACCENT,
-    FG_BORDER_EMERALD, FG_BORDER_ROSE, FG_DARK, FG_DIM, FG_GREEN, FG_LEFT, FG_MOD, FG_MUTED,
-    FG_PRIMARY, FG_RIGHT, FG_SKY, FG_VIOLET, FG_WHITE, Span, Style, spans_width,
+    BG_BRAND_PILL, BG_CANVAS, BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT, BG_MATCH,
+    BG_MATCH_ACTIVE, BG_RIGHT_TINT, BG_STATUS_BAR, BG_SURFACE, BoxSpec, Canvas, Color, FG_BORDER,
+    FG_BORDER_ACCENT, FG_BORDER_EMERALD, FG_BORDER_ROSE, FG_DARK, FG_DIM, FG_GREEN, FG_LEFT,
+    FG_MOD, FG_MUTED, FG_PRIMARY, FG_RIGHT, FG_SKY, FG_VIOLET, FG_WHITE, Span, Style, spans_width,
 };
 use super::layout::{Layout, Rect};
+use super::{MatchHighlight, Viewer};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -31,7 +31,7 @@ pub(super) fn render_frame(viewer: &Viewer) -> String {
         paint_inspector_card(&mut canvas, viewer, &layout, &insp);
     }
     if !layout.status.is_empty() {
-        paint_status_bar(&mut canvas, &layout);
+        paint_status_bar(&mut canvas, viewer, &layout);
     }
 
     canvas.into_frame()
@@ -95,6 +95,7 @@ fn hex_byte_style(
     rel: ByteRelation,
     is_cursor: bool,
     is_left_side: bool,
+    match_hl: MatchHighlight,
     row_bg: Color,
 ) -> Style {
     match byte {
@@ -114,20 +115,24 @@ fn hex_byte_style(
                 };
                 Style::new(FG_DARK, bg).bold()
             } else {
-                match rel {
-                    ByteRelation::Equal => {
-                        let fg = if b == 0 { FG_DIM } else { FG_PRIMARY };
-                        Style::new(fg, row_bg)
-                    }
-                    ByteRelation::Modified => {
-                        if is_left_side {
-                            Style::new(FG_LEFT, BG_LEFT_TINT).bold()
-                        } else {
-                            Style::new(FG_GREEN, BG_RIGHT_TINT).bold()
+                match match_hl {
+                    MatchHighlight::Active => Style::new(FG_WHITE, BG_MATCH_ACTIVE).bold(),
+                    MatchHighlight::Other => Style::new(FG_VIOLET, BG_MATCH).bold(),
+                    MatchHighlight::None => match rel {
+                        ByteRelation::Equal => {
+                            let fg = if b == 0 { FG_DIM } else { FG_PRIMARY };
+                            Style::new(fg, row_bg)
                         }
-                    }
-                    ByteRelation::Added => Style::new(FG_GREEN, BG_RIGHT_TINT).bold(),
-                    ByteRelation::Deleted => Style::new(FG_LEFT, BG_LEFT_TINT).bold(),
+                        ByteRelation::Modified => {
+                            if is_left_side {
+                                Style::new(FG_LEFT, BG_LEFT_TINT).bold()
+                            } else {
+                                Style::new(FG_GREEN, BG_RIGHT_TINT).bold()
+                            }
+                        }
+                        ByteRelation::Added => Style::new(FG_GREEN, BG_RIGHT_TINT).bold(),
+                        ByteRelation::Deleted => Style::new(FG_LEFT, BG_LEFT_TINT).bold(),
+                    },
                 }
             }
         }
@@ -139,6 +144,7 @@ fn ascii_byte_style(
     rel: ByteRelation,
     is_cursor: bool,
     is_left_side: bool,
+    match_hl: MatchHighlight,
     row_bg: Color,
 ) -> (char, Style) {
     match byte {
@@ -159,24 +165,28 @@ fn ascii_byte_style(
                 };
                 (ch, Style::new(FG_DARK, bg).bold())
             } else {
-                let style = match rel {
-                    ByteRelation::Equal => {
-                        let fg = if is_printable_ascii(b) {
-                            FG_PRIMARY
-                        } else {
-                            FG_DIM
-                        };
-                        Style::new(fg, row_bg)
-                    }
-                    ByteRelation::Modified => {
-                        if is_left_side {
-                            Style::new(FG_LEFT, BG_LEFT_TINT).bold()
-                        } else {
-                            Style::new(FG_GREEN, BG_RIGHT_TINT).bold()
+                let style = match match_hl {
+                    MatchHighlight::Active => Style::new(FG_WHITE, BG_MATCH_ACTIVE).bold(),
+                    MatchHighlight::Other => Style::new(FG_VIOLET, BG_MATCH).bold(),
+                    MatchHighlight::None => match rel {
+                        ByteRelation::Equal => {
+                            let fg = if is_printable_ascii(b) {
+                                FG_PRIMARY
+                            } else {
+                                FG_DIM
+                            };
+                            Style::new(fg, row_bg)
                         }
-                    }
-                    ByteRelation::Added => Style::new(FG_GREEN, BG_RIGHT_TINT).bold(),
-                    ByteRelation::Deleted => Style::new(FG_LEFT, BG_LEFT_TINT).bold(),
+                        ByteRelation::Modified => {
+                            if is_left_side {
+                                Style::new(FG_LEFT, BG_LEFT_TINT).bold()
+                            } else {
+                                Style::new(FG_GREEN, BG_RIGHT_TINT).bold()
+                            }
+                        }
+                        ByteRelation::Added => Style::new(FG_GREEN, BG_RIGHT_TINT).bold(),
+                        ByteRelation::Deleted => Style::new(FG_LEFT, BG_LEFT_TINT).bold(),
+                    },
                 };
                 (ch, style)
             }
@@ -326,9 +336,11 @@ fn paint_hex_row(
     is_left: bool,
     row_diff: bool,
     cursor_in_row: bool,
+    active_match_idx: Option<usize>,
 ) {
     let diff = viewer.diff();
     let cursor = viewer.cursor();
+    let search = viewer.search();
     let bytes = if is_left {
         &diff.left.bytes
     } else {
@@ -368,7 +380,8 @@ fn paint_hex_row(
         let rel = diff.relation_at(off);
         let is_cur = off == cursor;
         let byte = bytes.get(off).copied();
-        let style = hex_byte_style(byte, rel, is_cur, is_left, row_bg);
+        let match_hl = search.match_highlight_at(off, is_left, active_match_idx);
+        let style = hex_byte_style(byte, rel, is_cur, is_left, match_hl, row_bg);
         let (hi, lo) = match byte {
             Some(b) => (
                 HEX_DIGITS[(b >> 4) as usize] as char,
@@ -392,7 +405,8 @@ fn paint_hex_row(
         let rel = diff.relation_at(off);
         let is_cur = off == cursor;
         let byte = bytes.get(off).copied();
-        let (ch, style) = ascii_byte_style(byte, rel, is_cur, is_left, row_bg);
+        let match_hl = search.match_highlight_at(off, is_left, active_match_idx);
+        let (ch, style) = ascii_byte_style(byte, rel, is_cur, is_left, match_hl, row_bg);
         canvas.set(x, y, ch, style);
     }
 }
@@ -473,6 +487,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
 
     let dim_surface = Style::new(FG_DIM, BG_SURFACE);
     let dim_gutter = Style::new(FG_DIM, BG_CANVAS);
+    let active_match_idx = viewer.search().active_match_index(cursor);
 
     for r in 0..layout.body_rows {
         let row_idx = scroll_row + r;
@@ -545,6 +560,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                     true,
                     row_diff,
                     cursor_in_row,
+                    active_match_idx,
                 );
             } else {
                 let placeholder = if r == 0 && diff.left.bytes.is_empty() {
@@ -574,6 +590,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                     false,
                     row_diff,
                     cursor_in_row,
+                    active_match_idx,
                 );
             } else {
                 let placeholder = if r == 0 && diff.right.bytes.is_empty() {
@@ -739,13 +756,206 @@ fn paint_inspector_card(
     }
 }
 
-fn paint_status_bar(canvas: &mut Canvas, layout: &Layout) {
+fn scope_color(scope: SearchScope) -> Color {
+    match scope {
+        SearchScope::Both => FG_SKY,
+        SearchScope::Left => FG_LEFT,
+        SearchScope::Right => FG_RIGHT,
+    }
+}
+
+fn format_match_counter(viewer: &Viewer) -> (String, Color, bool) {
+    let search = viewer.search();
+    if search.query.is_empty() {
+        return ("type string…".to_string(), FG_DIM, false);
+    }
+    if search.matches.is_empty() {
+        return ("No match".to_string(), FG_LEFT, true);
+    }
+    let total = search.matches.len();
+    if let Some(idx) = search.active_match_index(viewer.cursor()) {
+        let text = if search.scope == SearchScope::Both {
+            format!("{}/{} ({})", idx + 1, total, search.matches[idx].side.tag())
+        } else {
+            format!("{}/{total}", idx + 1)
+        };
+        (text, FG_GREEN, true)
+    } else {
+        (format!("–/{total}"), FG_MOD, true)
+    }
+}
+
+fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, status: Rect) {
+    let search = viewer.search();
+    canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
+
+    let y = status.y;
+    let right = status.right();
+    let scope_text = format!("[{}]", search.scope.label());
+    let prefix = [
+        Span::bold(" FIND ", FG_WHITE).with_bg(BG_BRAND_PILL),
+        Span::new(" ", FG_PRIMARY),
+        Span::bold(&scope_text, scope_color(search.scope)).with_bg(BG_ELEVATED),
+        Span::new(" ", FG_PRIMARY),
+    ];
+    let input_x = canvas.put_spans(status.x, y, right, &prefix, BG_STATUS_BAR);
+    if input_x >= right {
+        return;
+    }
+
+    let (counter_text, counter_fg, counter_bold) = format_match_counter(viewer);
+    let counter_span = if counter_bold {
+        Span::bold(&counter_text, counter_fg)
+    } else {
+        Span::new(&counter_text, counter_fg)
+    };
+    let full_hint = "  Tab scope · ↑↓ match · Enter · Esc ";
+    let compact_hint = "  Tab · ↑↓ · Esc ";
+    let minimal_hint = " ";
+
+    let remaining = right.saturating_sub(input_x);
+    let counter_w = counter_text.chars().count();
+    let min_input_w = 12usize;
+
+    let hint = if remaining >= min_input_w + 2 + counter_w + full_hint.chars().count() {
+        full_hint
+    } else if remaining >= min_input_w + 2 + counter_w + compact_hint.chars().count() {
+        compact_hint
+    } else {
+        minimal_hint
+    };
+
+    let right_spans = [
+        Span::new(" ", FG_PRIMARY),
+        counter_span,
+        Span::new(hint, FG_MUTED),
+    ];
+    let right_w = spans_width(&right_spans);
+    let (input_end, draw_right) = if remaining > right_w + 3 {
+        (right - right_w, true)
+    } else if remaining > counter_w + 3 {
+        (right - (counter_w + 2), false)
+    } else {
+        (right, false)
+    };
+
+    let input_w = input_end.saturating_sub(input_x);
+    if input_w > 0 {
+        let field_style = Style::new(FG_PRIMARY, BG_SURFACE);
+        canvas.fill_rect(Rect::new(input_x, y, input_w, 1), field_style);
+
+        let chars: Vec<char> = search.query.chars().collect();
+        let cursor_idx = search.query[..search.input_pos.min(search.query.len())]
+            .chars()
+            .count();
+        let scroll_chars = if cursor_idx >= input_w {
+            cursor_idx + 1 - input_w
+        } else {
+            0
+        };
+        let cursor_style = Style::new(FG_DARK, FG_SKY).bold();
+
+        for col in 0..input_w {
+            let ci = scroll_chars + col;
+            let x = input_x + col;
+            if ci == cursor_idx {
+                let ch = chars.get(ci).copied().unwrap_or(' ');
+                canvas.set(x, y, ch, cursor_style);
+            } else if let Some(&ch) = chars.get(ci) {
+                canvas.set(x, y, ch, field_style);
+            }
+        }
+    }
+
+    if draw_right {
+        canvas.put_spans(input_end, y, right, &right_spans, BG_STATUS_BAR);
+    } else if input_end < right {
+        let fallback = [
+            Span::new(" ", FG_PRIMARY),
+            counter_span,
+            Span::new(" ", FG_PRIMARY),
+        ];
+        canvas.put_spans(input_end, y, right, &fallback, BG_STATUS_BAR);
+    }
+}
+
+fn paint_active_search_bar(canvas: &mut Canvas, viewer: &Viewer, status: Rect) {
+    let search = viewer.search();
+    canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
+
+    let y = status.y;
+    let right = status.right();
+    let scope_text = format!("[{}]", search.scope.label());
+    let (counter_text, counter_fg, counter_bold) = format_match_counter(viewer);
+    let counter_span = if counter_bold {
+        Span::bold(&counter_text, counter_fg)
+    } else {
+        Span::new(&counter_text, counter_fg)
+    };
+
+    let prefix = [
+        Span::bold(" FIND ", FG_WHITE).with_bg(BG_BRAND_PILL),
+        Span::new(" ", FG_PRIMARY),
+        Span::bold(&scope_text, scope_color(search.scope)).with_bg(BG_ELEVATED),
+        Span::new(" /", FG_MUTED),
+    ];
+    let query_x = canvas.put_spans(status.x, y, right, &prefix, BG_STATUS_BAR);
+    if query_x >= right {
+        return;
+    }
+
+    let full_hint = "  [/] match · / new · Esc clear ";
+    let compact_hint = "  [/] · Esc ";
+    let minimal_hint = " ";
+
+    let remaining = right.saturating_sub(query_x);
+    let counter_w = counter_text.chars().count();
+    let full_tail_w = 2 + counter_w + full_hint.chars().count();
+    let compact_tail_w = 2 + counter_w + compact_hint.chars().count();
+
+    let hint = if remaining >= 8 + full_tail_w {
+        full_hint
+    } else if remaining >= 6 + compact_tail_w {
+        compact_hint
+    } else {
+        minimal_hint
+    };
+
+    let tail_spans = [
+        Span::new("  ", FG_PRIMARY),
+        counter_span,
+        Span::new(hint, FG_MUTED),
+    ];
+    let tail_w = spans_width(&tail_spans);
+    let query_budget = remaining.saturating_sub(tail_w);
+    let query_display = truncate_plain(&search.query, query_budget.max(1));
+
+    let x = canvas.put_str(
+        query_x,
+        y,
+        right,
+        &query_display,
+        Style::new(FG_PRIMARY, BG_STATUS_BAR).bold(),
+    );
+    canvas.put_spans(x, y, right, &tail_spans, BG_STATUS_BAR);
+}
+
+fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+    if viewer.is_searching() {
+        paint_search_edit_bar(canvas, viewer, layout.status);
+        return;
+    }
+    if viewer.has_active_search() {
+        paint_active_search_bar(canvas, viewer, layout.status);
+        return;
+    }
+
     let badge = Span::bold(" ◆ bindelta ", FG_WHITE).with_bg(BG_BRAND_PILL);
     let full_hint = Span::new(
-        "  ↑/↓ row · ←/→ byte · click · PgUp/Dn · g/G · n/p hunk · q quit",
+        "  ↑/↓ row · ←/→ byte · / find · PgUp/Dn · g/G · n/p hunk · q quit",
         FG_MUTED,
     );
-    let compact_hint = Span::new("  ↑↓ row · ←→ byte · click · n/p hunk · q quit", FG_MUTED);
+    let compact_hint = Span::new("  ↑↓ · ←→ · / find · n/p hunk · q quit", FG_MUTED);
 
     let full = [badge, full_hint];
     let compact = [badge, compact_hint];

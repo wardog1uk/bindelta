@@ -2,9 +2,9 @@ mod canvas;
 mod layout;
 mod render;
 
-use crate::diff::DiffReport;
+use crate::diff::{DiffReport, SearchMatch, SearchScope};
 
-use self::layout::Layout;
+use self::layout::{Layout, search_scope_pill_x};
 
 /// Pure diff-viewing navigation commands handled by a [`Viewer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,10 +18,129 @@ pub enum Navigation {
     JumpEnd,
     NextHunk,
     PrevHunk,
+    NextMatch,
+    PrevMatch,
+}
+
+/// Pure search-bar editing and match-navigation actions handled by a [`Viewer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchAction {
+    InsertChar(char),
+    Backspace,
+    Delete,
+    ClearInput,
+    MoveInputLeft,
+    MoveInputRight,
+    MoveInputHome,
+    MoveInputEnd,
+    NextScope,
+    PrevScope,
+    NextMatch,
+    PrevMatch,
+    Confirm,
+    Cancel,
+}
+
+/// Search match highlight level for a rendered byte cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MatchHighlight {
+    None,
+    Other,
+    Active,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SearchState {
+    pub editing: bool,
+    pub active: bool,
+    pub query: String,
+    pub input_pos: usize,
+    pub scope: SearchScope,
+    pub matches: Vec<SearchMatch>,
+    origin_cursor: usize,
+    origin_scroll: usize,
+}
+
+impl SearchState {
+    pub(super) fn active_match_index(&self, cursor: usize) -> Option<usize> {
+        if !self.active || self.query.is_empty() || self.matches.is_empty() {
+            return None;
+        }
+        if let Ok(idx) = self.matches.binary_search_by_key(&cursor, |m| m.offset) {
+            return Some(idx);
+        }
+        let qlen = self.query.len();
+        let idx = self.matches.partition_point(|m| m.offset <= cursor);
+        if let Some(prev) = idx.checked_sub(1)
+            && self.matches[prev].offset.saturating_add(qlen) > cursor
+        {
+            return Some(prev);
+        }
+        None
+    }
+
+    pub(super) fn match_highlight_at(
+        &self,
+        offset: usize,
+        is_left: bool,
+        active_idx: Option<usize>,
+    ) -> MatchHighlight {
+        if !self.active || self.query.is_empty() || self.matches.is_empty() {
+            return MatchHighlight::None;
+        }
+        let qlen = self.query.len();
+        let mut idx = self.matches.partition_point(|m| m.offset <= offset);
+        while idx > 0 {
+            idx -= 1;
+            let m = self.matches[idx];
+            if m.offset.saturating_add(qlen) <= offset {
+                break;
+            }
+            if m.side.matches_side(is_left) {
+                return if active_idx == Some(idx) {
+                    MatchHighlight::Active
+                } else {
+                    MatchHighlight::Other
+                };
+            }
+        }
+        MatchHighlight::None
+    }
+
+    fn next_match_offset(&self, cursor: usize) -> Option<usize> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let idx = self.matches.partition_point(|m| m.offset <= cursor);
+        let target = if idx < self.matches.len() { idx } else { 0 };
+        Some(self.matches[target].offset)
+    }
+
+    fn prev_match_offset(&self, cursor: usize) -> Option<usize> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let idx = self.matches.partition_point(|m| m.offset < cursor);
+        let target = if idx > 0 {
+            idx - 1
+        } else {
+            self.matches.len() - 1
+        };
+        Some(self.matches[target].offset)
+    }
+
+    fn first_match_from(&self, origin: usize) -> Option<usize> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let idx = self.matches.partition_point(|m| m.offset < origin);
+        let target = if idx < self.matches.len() { idx } else { 0 };
+        Some(self.matches[target].offset)
+    }
 }
 
 /// Diff presentation state for a pair of binary files, owning cursor position,
-/// clamped scroll offset, and viewport dimensions.
+/// clamped scroll offset, search state, and viewport dimensions.
 #[derive(Debug, Clone)]
 pub struct Viewer {
     diff: DiffReport,
@@ -29,6 +148,7 @@ pub struct Viewer {
     scroll_row: usize,
     width: usize,
     height: usize,
+    search: SearchState,
 }
 
 impl Viewer {
@@ -42,6 +162,7 @@ impl Viewer {
             scroll_row: 0,
             width,
             height,
+            search: SearchState::default(),
         };
         viewer.clamp_scroll();
         viewer
@@ -55,6 +176,158 @@ impl Viewer {
     /// Current viewport dimensions `(width, height)`.
     pub fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    /// Whether the interactive string search prompt is currently open for input.
+    pub fn is_searching(&self) -> bool {
+        self.search.editing
+    }
+
+    /// Whether a search (editing or committed) is currently active.
+    pub fn has_active_search(&self) -> bool {
+        self.search.active
+    }
+
+    /// Open the interactive string search bar, saving the current cursor and scroll
+    /// position so cancelling can restore them.
+    pub fn open_search(&mut self) -> bool {
+        if self.search.editing {
+            return false;
+        }
+        self.search.editing = true;
+        self.search.active = true;
+        self.search.query.clear();
+        self.search.input_pos = 0;
+        self.search.matches.clear();
+        self.search.origin_cursor = self.cursor;
+        self.search.origin_scroll = self.scroll_row;
+        true
+    }
+
+    /// Clear any active search query and match highlights.
+    pub fn clear_search(&mut self) -> bool {
+        if !self.search.active && !self.search.editing {
+            return false;
+        }
+        self.search.editing = false;
+        self.search.active = false;
+        self.search.query.clear();
+        self.search.input_pos = 0;
+        self.search.matches.clear();
+        true
+    }
+
+    /// Apply a pure [`SearchAction`] while the search bar is open.
+    ///
+    /// Returns `true` when search state, cursor, or scroll changed.
+    pub fn handle_search(&mut self, action: SearchAction) -> bool {
+        if !self.search.editing {
+            return false;
+        }
+
+        match action {
+            SearchAction::InsertChar(ch) => {
+                if ch.is_control() {
+                    return false;
+                }
+                self.search.query.insert(self.search.input_pos, ch);
+                self.search.input_pos += ch.len_utf8();
+                self.refresh_search_matches(true);
+                true
+            }
+            SearchAction::Backspace => {
+                if self.search.input_pos == 0 {
+                    return false;
+                }
+                let prev = prev_char_boundary(&self.search.query, self.search.input_pos);
+                self.search.query.remove(prev);
+                self.search.input_pos = prev;
+                self.refresh_search_matches(true);
+                true
+            }
+            SearchAction::Delete => {
+                if self.search.input_pos >= self.search.query.len() {
+                    return false;
+                }
+                self.search.query.remove(self.search.input_pos);
+                self.refresh_search_matches(true);
+                true
+            }
+            SearchAction::ClearInput => {
+                if self.search.query.is_empty() {
+                    return false;
+                }
+                self.search.query.clear();
+                self.search.input_pos = 0;
+                self.refresh_search_matches(true);
+                true
+            }
+            SearchAction::MoveInputLeft => {
+                if self.search.input_pos == 0 {
+                    return false;
+                }
+                self.search.input_pos =
+                    prev_char_boundary(&self.search.query, self.search.input_pos);
+                true
+            }
+            SearchAction::MoveInputRight => {
+                if self.search.input_pos >= self.search.query.len() {
+                    return false;
+                }
+                self.search.input_pos =
+                    next_char_boundary(&self.search.query, self.search.input_pos);
+                true
+            }
+            SearchAction::MoveInputHome => {
+                if self.search.input_pos == 0 {
+                    return false;
+                }
+                self.search.input_pos = 0;
+                true
+            }
+            SearchAction::MoveInputEnd => {
+                let len = self.search.query.len();
+                if self.search.input_pos == len {
+                    return false;
+                }
+                self.search.input_pos = len;
+                true
+            }
+            SearchAction::NextScope => {
+                self.search.scope = self.search.scope.next();
+                self.refresh_search_matches(true);
+                true
+            }
+            SearchAction::PrevScope => {
+                self.search.scope = self.search.scope.prev();
+                self.refresh_search_matches(true);
+                true
+            }
+            SearchAction::NextMatch => self.navigate(Navigation::NextMatch),
+            SearchAction::PrevMatch => self.navigate(Navigation::PrevMatch),
+            SearchAction::Confirm => {
+                self.search.editing = false;
+                if self.search.query.is_empty() {
+                    self.search.active = false;
+                    self.search.matches.clear();
+                }
+                true
+            }
+            SearchAction::Cancel => {
+                self.search.editing = false;
+                self.search.active = false;
+                self.search.query.clear();
+                self.search.input_pos = 0;
+                self.search.matches.clear();
+                self.cursor = self
+                    .search
+                    .origin_cursor
+                    .min(self.diff.max_len().saturating_sub(1));
+                self.scroll_row = self.search.origin_scroll;
+                self.clamp_scroll();
+                true
+            }
+        }
     }
 
     /// Update viewport dimensions and re-clamp scroll.
@@ -135,16 +408,40 @@ impl Viewer {
                     self.cursor = off;
                 }
             }
+            Navigation::NextMatch => {
+                if let Some(off) = self.search.next_match_offset(self.cursor) {
+                    self.cursor = off;
+                }
+            }
+            Navigation::PrevMatch => {
+                if let Some(off) = self.search.prev_match_offset(self.cursor) {
+                    self.cursor = off;
+                }
+            }
         }
 
         self.clamp_scroll();
         (self.cursor, self.scroll_row) != prev
     }
 
-    /// Select the byte rendered at 0-based viewport cell `(col, row)`, if any.
+    /// Select the byte rendered at 0-based viewport cell `(col, row)`, or toggle the
+    /// search scope badge when clicking it in the search bar.
     ///
-    /// Returns `true` when the cursor moved to a new byte offset.
+    /// Returns `true` when the cursor or search state changed.
     pub fn click(&mut self, col: usize, row: usize) -> bool {
+        if self.search.active {
+            let layout = self.layout();
+            if layout.status.contains(col, row)
+                && let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
+                && col >= start
+                && col < end
+            {
+                self.search.scope = self.search.scope.next();
+                self.refresh_search_matches(self.search.editing);
+                return true;
+            }
+        }
+
         let Some(offset) = self.byte_offset_at(col, row) else {
             return false;
         };
@@ -195,6 +492,39 @@ impl Viewer {
         self.scroll_row
     }
 
+    pub(super) fn search(&self) -> &SearchState {
+        &self.search
+    }
+
+    fn refresh_search_matches(&mut self, anchor_at_origin: bool) {
+        self.search.matches = self.diff.find_string(&self.search.query, self.search.scope);
+        if self.search.query.is_empty() {
+            if anchor_at_origin {
+                self.cursor = self
+                    .search
+                    .origin_cursor
+                    .min(self.diff.max_len().saturating_sub(1));
+                self.scroll_row = self.search.origin_scroll;
+            }
+        } else {
+            let anchor = if anchor_at_origin {
+                self.search.origin_cursor
+            } else {
+                self.cursor
+            };
+            if let Some(off) = self.search.first_match_from(anchor) {
+                self.cursor = off;
+            } else if anchor_at_origin {
+                self.cursor = self
+                    .search
+                    .origin_cursor
+                    .min(self.diff.max_len().saturating_sub(1));
+                self.scroll_row = self.search.origin_scroll;
+            }
+        }
+        self.clamp_scroll();
+    }
+
     fn layout(&self) -> Layout {
         Layout::compute(self.diff.max_len(), self.width, self.height)
     }
@@ -226,12 +556,37 @@ impl Viewer {
     }
 }
 
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 {
+        i -= 1;
+        if s.is_char_boundary(i) {
+            return i;
+        }
+    }
+    0
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() {
+        i += 1;
+        if s.is_char_boundary(i) {
+            return i;
+        }
+    }
+    s.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diff::FileData;
     use crate::viewer::canvas::test_ansi::{parse_ansi_cells, strip_ansi};
-    use crate::viewer::canvas::{BG_CURSOR_DIFF, BG_ELEVATED, BG_LEFT_TINT, BG_SURFACE};
+    use crate::viewer::canvas::{
+        BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT, BG_MATCH, BG_MATCH_ACTIVE,
+        BG_SURFACE,
+    };
 
     fn sample_report() -> DiffReport {
         let left = vec![0x41u8; 256];
@@ -779,5 +1134,206 @@ mod tests {
         let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
         assert_eq!(viewer.scroll_row(), max_scroll);
         assert!(!viewer.navigate(Navigation::ScrollRows(3)));
+    }
+
+    #[test]
+    fn string_search_jumps_edits_filters_scopes_and_restores_on_cancel() {
+        let mut left = vec![0x20u8; 512];
+        let mut right = left.clone();
+        left[10..15].copy_from_slice(b"hello");
+        right[240..245].copy_from_slice(b"hello");
+        left[400..405].copy_from_slice(b"hello");
+        right[400..405].copy_from_slice(b"hello");
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("left.bin", left),
+            FileData::from_bytes("right.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+        assert!(viewer.navigate(Navigation::JumpStart));
+        assert_eq!(viewer.cursor(), 0);
+
+        // Open search and type "helo", move left, insert 'l' -> "hello".
+        assert!(viewer.open_search());
+        assert!(viewer.is_searching());
+        assert!(viewer.has_active_search());
+        for ch in ['h', 'e', 'l', 'o'] {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 0); // "helo" not found -> stays at origin
+        assert!(strip_ansi(&viewer.render_frame()).contains("No match"));
+
+        assert!(viewer.handle_search(SearchAction::MoveInputLeft));
+        assert!(viewer.handle_search(SearchAction::InsertChar('l')));
+        assert_eq!(viewer.cursor(), 10); // live jump to first match (Left)
+        let editing_frame = strip_ansi(&viewer.render_frame());
+        assert!(editing_frame.contains("[BOTH]"));
+        assert!(editing_frame.contains("1/3 (L)"));
+
+        // Step matches forward and backward with wrap-around.
+        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.cursor(), 240); // Right-only match (distant row scrolled into view)
+        assert!(strip_ansi(&viewer.render_frame()).contains("2/3 (R)"));
+
+        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.cursor(), 400); // Both panes match
+        assert!(strip_ansi(&viewer.render_frame()).contains("3/3 (L+R)"));
+
+        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.cursor(), 10); // wraps to first match
+
+        assert!(viewer.handle_search(SearchAction::PrevMatch));
+        assert_eq!(viewer.cursor(), 400); // wraps to last match
+
+        // Switch scope to RIGHT only -> matches are [240, 400].
+        assert!(viewer.handle_search(SearchAction::PrevScope));
+        assert_eq!(viewer.cursor(), 240);
+        let right_frame = strip_ansi(&viewer.render_frame());
+        assert!(right_frame.contains("[RIGHT]"));
+        assert!(right_frame.contains("1/2"));
+
+        // Confirm search and step using normal-mode Navigation::NextMatch / PrevMatch.
+        assert!(viewer.handle_search(SearchAction::Confirm));
+        assert!(!viewer.is_searching());
+        assert!(viewer.has_active_search());
+        assert_eq!(viewer.cursor(), 240);
+        assert!(viewer.navigate(Navigation::NextMatch));
+        assert_eq!(viewer.cursor(), 400);
+        assert!(viewer.navigate(Navigation::PrevMatch));
+        assert_eq!(viewer.cursor(), 240);
+
+        // Clicking the scope badge in committed search bar cycles scope (RIGHT -> BOTH).
+        let layout = viewer.layout();
+        assert!(viewer.click(layout.status.x + 8, layout.status.y));
+        assert!(strip_ansi(&viewer.render_frame()).contains("[BOTH]"));
+
+        // Clear search restores normal status bar.
+        assert!(viewer.clear_search());
+        assert!(!viewer.has_active_search());
+        assert!(!viewer.clear_search());
+
+        // Start a new search from offset 240, type "hello", then Cancel restores cursor 240.
+        assert!(viewer.open_search());
+        assert!(viewer.handle_search(SearchAction::NextScope)); // LEFT: [10, 400]
+        for ch in "hello".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 400); // first match >= origin 240
+        assert!(viewer.handle_search(SearchAction::Cancel));
+        assert!(!viewer.is_searching());
+        assert!(!viewer.has_active_search());
+        assert_eq!(viewer.cursor(), 240);
+
+        // Input editing helpers: Home, Delete, End, Backspace, ClearInput.
+        assert!(viewer.open_search());
+        for ch in "abc".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert!(viewer.handle_search(SearchAction::MoveInputHome));
+        assert!(!viewer.handle_search(SearchAction::MoveInputLeft));
+        assert!(viewer.handle_search(SearchAction::Delete)); // "bc"
+        assert!(viewer.handle_search(SearchAction::MoveInputEnd));
+        assert!(!viewer.handle_search(SearchAction::MoveInputRight));
+        assert!(viewer.handle_search(SearchAction::Backspace)); // "b"
+        assert!(viewer.handle_search(SearchAction::ClearInput)); // ""
+        assert!(!viewer.handle_search(SearchAction::ClearInput));
+        assert!(viewer.handle_search(SearchAction::Confirm)); // empty confirm clears active search
+        assert!(!viewer.has_active_search());
+    }
+
+    #[test]
+    fn search_highlights_only_matching_pane_and_preserves_cursor_and_frame_dimensions() {
+        let mut left = vec![0x20u8; 64];
+        let mut right = vec![0x20u8; 64];
+        // "cat" at offset 2 in left only, and "cat" at offset 10 in both.
+        left[2..5].copy_from_slice(b"cat");
+        left[10..13].copy_from_slice(b"cat");
+        right[10..13].copy_from_slice(b"cat");
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("l.bin", left),
+            FileData::from_bytes("r.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 160, 24);
+        assert!(viewer.open_search());
+        for ch in "cat".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 2);
+
+        let layout = viewer.layout();
+        let frame = viewer.render_frame();
+        let lines: Vec<&str> = frame.split('\n').collect();
+        let row_y = layout.left_pane.inner().y + 1;
+        let cells = parse_ansi_cells(lines[row_y]);
+
+        let left_inner = layout.left_pane.inner();
+        let right_inner = layout.right_pane.inner();
+
+        // Active match at offset 2..5 exists only in LEFT pane:
+        // byte 2 is cursor (diff -> BG_CURSOR_DIFF), byte 3 in left has BG_MATCH_ACTIVE,
+        // byte 3 in right is NOT highlighted as a match.
+        assert_eq!(
+            cells[layout.hex_byte_x(left_inner, 2)].bg,
+            Some(BG_CURSOR_DIFF)
+        );
+        assert_eq!(
+            cells[layout.hex_byte_x(left_inner, 3)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_eq!(
+            cells[layout.ascii_byte_x(left_inner, 3)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_ne!(
+            cells[layout.hex_byte_x(right_inner, 3)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_ne!(cells[layout.hex_byte_x(right_inner, 3)].bg, Some(BG_MATCH));
+
+        // Second match at offset 10..13 exists in BOTH panes -> BG_MATCH in both panes.
+        assert_eq!(cells[layout.hex_byte_x(left_inner, 10)].bg, Some(BG_MATCH));
+        assert_eq!(cells[layout.hex_byte_x(right_inner, 10)].bg, Some(BG_MATCH));
+
+        // Jump to second match (equal bytes) -> cursor gets BG_CURSOR_EQ, rest gets BG_MATCH_ACTIVE in both.
+        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.cursor(), 10);
+        let cells2 = parse_ansi_cells(viewer.render_frame().split('\n').nth(row_y).unwrap());
+        assert_eq!(
+            cells2[layout.hex_byte_x(left_inner, 10)].bg,
+            Some(BG_CURSOR_EQ)
+        );
+        assert_eq!(
+            cells2[layout.hex_byte_x(left_inner, 11)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_eq!(
+            cells2[layout.hex_byte_x(right_inner, 11)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+
+        // Verify exact frame dimensions across tiny and wide viewports in both editing and committed modes,
+        // including a query longer than the input field.
+        for ch in "0123456789abcdefghijklmnopqrstuvwxyz".chars() {
+            viewer.handle_search(SearchAction::InsertChar(ch));
+        }
+        for committed in [false, true] {
+            if committed {
+                viewer.handle_search(SearchAction::Confirm);
+            }
+            for &(w, h) in &[(1, 1), (4, 2), (12, 4), (40, 6), (80, 24), (160, 24)] {
+                viewer.resize(w, h);
+                let out = viewer.render_frame();
+                let out_lines: Vec<&str> = out.split('\n').collect();
+                assert_eq!(out_lines.len(), h, "height mismatch at {w}x{h}");
+                for (idx, line) in out_lines.iter().enumerate() {
+                    assert_eq!(
+                        strip_ansi(line).chars().count(),
+                        w,
+                        "width mismatch on line {idx} at {w}x{h}"
+                    );
+                }
+            }
+        }
     }
 }

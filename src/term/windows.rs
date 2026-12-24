@@ -35,7 +35,9 @@ const RIGHT_CTRL_PRESSED: u32 = 0x0004;
 const LEFT_CTRL_PRESSED: u32 = 0x0008;
 const SHIFT_PRESSED: u32 = 0x0010;
 
+const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_PRIOR: u16 = 0x21;
 const VK_NEXT: u16 = 0x22;
@@ -45,8 +47,12 @@ const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
 const VK_C: u16 = 0x43;
 const VK_D: u16 = 0x44;
+const VK_F: u16 = 0x46;
+const VK_N: u16 = 0x4E;
+const VK_P: u16 = 0x50;
 const VK_U: u16 = 0x55;
 
 const CP_UTF8: u32 = 65001;
@@ -253,22 +259,31 @@ fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
 
     match key.u_char {
         0x03 => return Some(Key::Ctrl('c')),
-        0x15 => return Some(Key::Ctrl('u')),
         0x04 => return Some(Key::Ctrl('d')),
+        0x06 => return Some(Key::Ctrl('f')),
+        0x0E => return Some(Key::Ctrl('n')),
+        0x10 => return Some(Key::Ctrl('p')),
+        0x15 => return Some(Key::Ctrl('u')),
         _ => {}
     }
 
     if ctrl && !alt {
         return match key.w_virtual_key_code {
             VK_C => Some(Key::Ctrl('c')),
-            VK_U => Some(Key::Ctrl('u')),
             VK_D => Some(Key::Ctrl('d')),
+            VK_F => Some(Key::Ctrl('f')),
+            VK_N => Some(Key::Ctrl('n')),
+            VK_P => Some(Key::Ctrl('p')),
+            VK_U => Some(Key::Ctrl('u')),
             _ => None,
         };
     }
 
     match key.w_virtual_key_code {
         VK_ESCAPE => return Some(Key::Escape),
+        VK_RETURN => return Some(Key::Enter),
+        VK_BACK => return Some(Key::Backspace),
+        VK_DELETE => return Some(Key::Delete),
         VK_LEFT => return Some(Key::Left),
         VK_RIGHT => return Some(Key::Right),
         VK_UP => return Some(Key::Up),
@@ -290,6 +305,8 @@ fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
     match char::from_u32(u32::from(key.u_char)) {
         Some('\x1b') => Some(Key::Escape),
         Some('\t') => Some(Key::Tab),
+        Some('\r' | '\n') => Some(Key::Enter),
+        Some('\x08' | '\x7f') => Some(Key::Backspace),
         Some(c) if !c.is_control() => Some(Key::Char(c)),
         _ => None,
     }
@@ -534,6 +551,30 @@ mod tests {
         assert_eq!(
             decode_key_event(&make_key(true, 0x47, u16::from(b'G'), SHIFT_PRESSED)),
             Some(Key::Char('G'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_RETURN, 0x0D, 0)),
+            Some(Key::Enter)
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_BACK, 0x08, 0)),
+            Some(Key::Backspace)
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_DELETE, 0, 0)),
+            Some(Key::Delete)
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_F, 0x06, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('f'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_N, 0x0E, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('n'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_P, 0x10, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('p'))
         );
     }
 

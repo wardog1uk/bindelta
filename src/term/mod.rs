@@ -12,7 +12,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 
-use crate::viewer::{Navigation, Viewer};
+use crate::viewer::{Navigation, SearchAction, Viewer};
 
 #[cfg(not(windows))]
 const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
@@ -31,6 +31,9 @@ const MOUSE_SCROLL_ROWS: isize = 3;
 pub enum Key {
     Char(char),
     Ctrl(char),
+    Enter,
+    Backspace,
+    Delete,
     Escape,
     Tab,
     BackTab,
@@ -205,16 +208,42 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
                 TerminalEvent::Resize(w, h) => {
                     dirty |= viewer.resize(w, h);
                 }
-                TerminalEvent::Key(key) => match map_key(key) {
-                    Some(SessionCommand::Exit) => {
-                        should_exit = true;
-                        break;
+                TerminalEvent::Key(key) => {
+                    if viewer.is_searching() {
+                        match map_search_key(key) {
+                            Some(SearchKeyCommand::Exit) => {
+                                should_exit = true;
+                                break;
+                            }
+                            Some(SearchKeyCommand::Action(action)) => {
+                                dirty |= viewer.handle_search(action);
+                            }
+                            None => {}
+                        }
+                    } else {
+                        match map_key(key) {
+                            Some(SessionCommand::Exit) => {
+                                should_exit = true;
+                                break;
+                            }
+                            Some(SessionCommand::Escape) => {
+                                if viewer.has_active_search() {
+                                    dirty |= viewer.clear_search();
+                                } else {
+                                    should_exit = true;
+                                    break;
+                                }
+                            }
+                            Some(SessionCommand::OpenSearch) => {
+                                dirty |= viewer.open_search();
+                            }
+                            Some(SessionCommand::Navigate(nav)) => {
+                                dirty |= viewer.navigate(nav);
+                            }
+                            None => {}
+                        }
                     }
-                    Some(SessionCommand::Navigate(nav)) => {
-                        dirty |= viewer.navigate(nav);
-                    }
-                    None => {}
-                },
+                }
                 TerminalEvent::Mouse(mouse) => match mouse {
                     MouseEvent::LeftDown { col, row } => {
                         dirty |= viewer.click(col, row);
@@ -342,13 +371,22 @@ impl<T: Terminal> Drop for ScreenGuard<'_, T> {
 
 enum SessionCommand {
     Exit,
+    Escape,
+    OpenSearch,
     Navigate(Navigation),
+}
+
+enum SearchKeyCommand {
+    Exit,
+    Action(SearchAction),
 }
 
 /// Single cross-platform keymap translating normalized [`Key`]s into session or navigation commands.
 fn map_key(key: Key) -> Option<SessionCommand> {
     match key {
-        Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') | Key::Escape => Some(SessionCommand::Exit),
+        Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') => Some(SessionCommand::Exit),
+        Key::Escape => Some(SessionCommand::Escape),
+        Key::Char('/') | Key::Ctrl('f' | 'F') => Some(SessionCommand::OpenSearch),
         Key::Left | Key::Char('h' | 'H') => {
             Some(SessionCommand::Navigate(Navigation::MoveBytes(-1)))
         }
@@ -365,6 +403,30 @@ fn map_key(key: Key) -> Option<SessionCommand> {
         Key::End | Key::Char('G') => Some(SessionCommand::Navigate(Navigation::JumpEnd)),
         Key::Tab | Key::Char('n' | 'N') => Some(SessionCommand::Navigate(Navigation::NextHunk)),
         Key::BackTab | Key::Char('p' | 'P') => Some(SessionCommand::Navigate(Navigation::PrevHunk)),
+        Key::Char(']') => Some(SessionCommand::Navigate(Navigation::NextMatch)),
+        Key::Char('[') => Some(SessionCommand::Navigate(Navigation::PrevMatch)),
+        _ => None,
+    }
+}
+
+/// Keymap active while the interactive string search prompt is open.
+fn map_search_key(key: Key) -> Option<SearchKeyCommand> {
+    match key {
+        Key::Ctrl('c' | 'C') => Some(SearchKeyCommand::Exit),
+        Key::Escape => Some(SearchKeyCommand::Action(SearchAction::Cancel)),
+        Key::Enter => Some(SearchKeyCommand::Action(SearchAction::Confirm)),
+        Key::Backspace => Some(SearchKeyCommand::Action(SearchAction::Backspace)),
+        Key::Delete => Some(SearchKeyCommand::Action(SearchAction::Delete)),
+        Key::Ctrl('u' | 'U') => Some(SearchKeyCommand::Action(SearchAction::ClearInput)),
+        Key::Left => Some(SearchKeyCommand::Action(SearchAction::MoveInputLeft)),
+        Key::Right => Some(SearchKeyCommand::Action(SearchAction::MoveInputRight)),
+        Key::Home => Some(SearchKeyCommand::Action(SearchAction::MoveInputHome)),
+        Key::End => Some(SearchKeyCommand::Action(SearchAction::MoveInputEnd)),
+        Key::Tab => Some(SearchKeyCommand::Action(SearchAction::NextScope)),
+        Key::BackTab => Some(SearchKeyCommand::Action(SearchAction::PrevScope)),
+        Key::Down | Key::Ctrl('n' | 'N') => Some(SearchKeyCommand::Action(SearchAction::NextMatch)),
+        Key::Up | Key::Ctrl('p' | 'P') => Some(SearchKeyCommand::Action(SearchAction::PrevMatch)),
+        Key::Char(ch) => Some(SearchKeyCommand::Action(SearchAction::InsertChar(ch))),
         _ => None,
     }
 }
@@ -810,5 +872,79 @@ mod tests {
             assert!(fake.writes[0].contains("\x1b[?1000h\x1b[?1006h"));
             assert!(fake.writes[5].contains("\x1b[?1006l\x1b[?1000l"));
         }
+    }
+
+    #[test]
+    fn session_supports_interactive_string_search_scope_switching_and_escape_handling() {
+        let mut left = vec![0x20u8; 256];
+        let mut right = left.clone();
+        left[16..21].copy_from_slice(b"query");
+        right[80..85].copy_from_slice(b"query");
+        left[160..165].copy_from_slice(b"query");
+        right[160..165].copy_from_slice(b"query");
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("left.bin", left),
+            FileData::from_bytes("right.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+        assert_eq!(viewer.cursor(), 16); // first hunk
+
+        // Move away to offset 0 first, then search "query" (note 'q' must type, not quit!).
+        let mut fake = FakeTerminal::new(
+            (120, 24),
+            [
+                vec![TerminalEvent::Key(Key::Home)], // cursor -> 0
+                vec![
+                    TerminalEvent::Key(Key::Char('/')),
+                    TerminalEvent::Key(Key::Char('q')),
+                    TerminalEvent::Key(Key::Char('u')),
+                    TerminalEvent::Key(Key::Char('e')),
+                    TerminalEvent::Key(Key::Char('r')),
+                    TerminalEvent::Key(Key::Char('y')),
+                ], // live jumps to 16 (Left)
+                vec![TerminalEvent::Key(Key::Down)], // next match -> 80 (Right)
+                vec![TerminalEvent::Key(Key::Enter)], // confirm search at 80
+                vec![TerminalEvent::Key(Key::Char(']'))], // next match -> 160 (L+R)
+                vec![TerminalEvent::Key(Key::Char('['))], // prev match -> 80 (R)
+                vec![TerminalEvent::Key(Key::Escape)], // clears active search (does NOT quit!)
+                // Open search via Ctrl+F, toggle to RIGHT scope with Tab twice, verify jump to 80, then cancel.
+                vec![
+                    TerminalEvent::Key(Key::Ctrl('f')),
+                    TerminalEvent::Key(Key::Tab), // LEFT
+                    TerminalEvent::Key(Key::Tab), // RIGHT
+                    TerminalEvent::Key(Key::Char('q')),
+                    TerminalEvent::Key(Key::Char('u')),
+                    TerminalEvent::Key(Key::Char('e')),
+                    TerminalEvent::Key(Key::Char('r')),
+                    TerminalEvent::Key(Key::Char('y')),
+                ],
+                vec![TerminalEvent::Key(Key::Escape)], // cancels search, restores cursor to 80
+                vec![TerminalEvent::Key(Key::Escape)], // no active search -> quits cleanly
+            ],
+        );
+
+        run_session_with(&mut fake, &mut viewer).unwrap();
+
+        assert!(!viewer.is_searching());
+        assert!(!viewer.has_active_search());
+        assert_eq!(viewer.cursor(), 80);
+        // Searching rendered the FIND bar and match counters.
+        assert!(fake.writes.iter().any(|w| w.contains("FIND")));
+        assert!(fake.writes.iter().any(|w| w.contains("2/3 (R)")));
+        assert!(fake.writes.iter().any(|w| w.contains("[RIGHT]")));
+        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
+
+        // Ctrl+C exits immediately even while search prompt is open.
+        let mut fake_ctrl_c = FakeTerminal::new(
+            (120, 24),
+            [vec![
+                TerminalEvent::Key(Key::Char('/')),
+                TerminalEvent::Key(Key::Char('a')),
+                TerminalEvent::Key(Key::Ctrl('c')),
+            ]],
+        );
+        run_session_with(&mut fake_ctrl_c, &mut viewer).unwrap();
+        assert_eq!(fake_ctrl_c.writes.last().unwrap().as_bytes(), ANSI_EXIT);
     }
 }

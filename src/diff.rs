@@ -64,6 +64,79 @@ pub struct Hunk {
     pub changed_bytes: usize,
 }
 
+/// Which file(s) in a [`DiffReport`] to search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+impl SearchScope {
+    /// Advance to the next search scope (`Both -> Left -> Right -> Both`).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Both => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Both,
+        }
+    }
+
+    /// Step to the previous search scope (`Both -> Right -> Left -> Both`).
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Both => Self::Right,
+            Self::Left => Self::Both,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// Short display label for the search bar.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Both => "BOTH",
+            Self::Left => "LEFT",
+            Self::Right => "RIGHT",
+        }
+    }
+}
+
+/// Which file side(s) matched a search query at a given offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchSide {
+    Left,
+    Right,
+    Both,
+}
+
+impl MatchSide {
+    /// Whether this match covers the requested pane (`true` for left, `false` for right).
+    pub const fn matches_side(self, is_left: bool) -> bool {
+        match self {
+            Self::Left => is_left,
+            Self::Right => !is_left,
+            Self::Both => true,
+        }
+    }
+
+    /// Compact side badge for match status display.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Left => "L",
+            Self::Right => "R",
+            Self::Both => "L+R",
+        }
+    }
+}
+
+/// A byte-offset match of a search query within a [`DiffReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub offset: usize,
+    pub side: MatchSide,
+}
+
 /// Per-kind hunk totals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HunkCounts {
@@ -235,6 +308,105 @@ impl DiffReport {
         let idx = self.hunks.partition_point(|h| h.end <= offset);
         self.hunks.get(idx).copied().filter(|h| offset >= h.start)
     }
+
+    /// Find all non-overlapping occurrences of `needle` (as UTF-8 bytes) across the
+    /// file(s) selected by `scope`, sorted by byte offset.
+    pub fn find_string(&self, needle: &str, scope: SearchScope) -> Vec<SearchMatch> {
+        self.find_bytes(needle.as_bytes(), scope)
+    }
+
+    /// Find all non-overlapping occurrences of `needle` across the file(s) selected
+    /// by `scope`, sorted by byte offset.
+    pub fn find_bytes(&self, needle: &[u8], scope: SearchScope) -> Vec<SearchMatch> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        match scope {
+            SearchScope::Left => find_non_overlapping(&self.left.bytes, needle)
+                .into_iter()
+                .map(|offset| SearchMatch {
+                    offset,
+                    side: MatchSide::Left,
+                })
+                .collect(),
+            SearchScope::Right => find_non_overlapping(&self.right.bytes, needle)
+                .into_iter()
+                .map(|offset| SearchMatch {
+                    offset,
+                    side: MatchSide::Right,
+                })
+                .collect(),
+            SearchScope::Both => {
+                let left = find_non_overlapping(&self.left.bytes, needle);
+                let right = find_non_overlapping(&self.right.bytes, needle);
+                merge_search_matches(&left, &right)
+            }
+        }
+    }
+}
+
+fn find_non_overlapping(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut matches = Vec::new();
+    let nlen = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return matches;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + nlen] == needle {
+            matches.push(i);
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+fn merge_search_matches(left: &[usize], right: &[usize]) -> Vec<SearchMatch> {
+    let mut out = Vec::with_capacity(left.len().max(right.len()));
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(SearchMatch {
+                    offset: left[i],
+                    side: MatchSide::Left,
+                });
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(SearchMatch {
+                    offset: right[j],
+                    side: MatchSide::Right,
+                });
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(SearchMatch {
+                    offset: left[i],
+                    side: MatchSide::Both,
+                });
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    for &offset in &left[i..] {
+        out.push(SearchMatch {
+            offset,
+            side: MatchSide::Left,
+        });
+    }
+    for &offset in &right[j..] {
+        out.push(SearchMatch {
+            offset,
+            side: MatchSide::Right,
+        });
+    }
+    out
 }
 
 fn group_hunks(left: &[u8], right: &[u8], diff_offsets: &[usize]) -> Vec<Hunk> {
@@ -611,5 +783,103 @@ mod tests {
         assert_eq!(report.prev_hunk_start(90), Some(40));
         assert_eq!(report.prev_hunk_start(91), Some(90));
         assert_eq!(report.prev_hunk_start(127), Some(90));
+    }
+
+    #[test]
+    fn find_string_matches_across_scopes_merges_sides_and_handles_edge_cases() {
+        let left = b"alpha hello_world aaaa \xC3\xA9".to_vec();
+        let right = b"beta  hello_world  aaaa foo".to_vec();
+        let report = DiffReport::compute(
+            FileData::from_bytes("l.bin", left),
+            FileData::from_bytes("r.bin", right),
+        );
+
+        // Empty query and missing needle yield no matches.
+        assert!(report.find_string("", SearchScope::Both).is_empty());
+        assert!(report.find_string("missing", SearchScope::Both).is_empty());
+        assert!(
+            report
+                .find_string(
+                    "string_longer_than_both_files_combined_12345",
+                    SearchScope::Both
+                )
+                .is_empty()
+        );
+
+        // Left-only and right-only matches respect scope filtering.
+        assert_eq!(
+            report.find_string("alpha", SearchScope::Both),
+            vec![SearchMatch {
+                offset: 0,
+                side: MatchSide::Left
+            }]
+        );
+        assert_eq!(
+            report.find_string("alpha", SearchScope::Left),
+            vec![SearchMatch {
+                offset: 0,
+                side: MatchSide::Left
+            }]
+        );
+        assert!(report.find_string("alpha", SearchScope::Right).is_empty());
+
+        assert_eq!(
+            report.find_string("foo", SearchScope::Both),
+            vec![SearchMatch {
+                offset: 24,
+                side: MatchSide::Right
+            }]
+        );
+        assert!(report.find_string("foo", SearchScope::Left).is_empty());
+
+        // Same offset in both files merges into MatchSide::Both.
+        assert_eq!(
+            report.find_string("hello", SearchScope::Both),
+            vec![SearchMatch {
+                offset: 6,
+                side: MatchSide::Both
+            }]
+        );
+
+        // Non-overlapping repeated substring shifted by 1 byte between left (18, 20) and right (19, 21).
+        assert_eq!(
+            report.find_string("aa", SearchScope::Both),
+            vec![
+                SearchMatch {
+                    offset: 18,
+                    side: MatchSide::Left
+                },
+                SearchMatch {
+                    offset: 19,
+                    side: MatchSide::Right
+                },
+                SearchMatch {
+                    offset: 20,
+                    side: MatchSide::Left
+                },
+                SearchMatch {
+                    offset: 21,
+                    side: MatchSide::Right
+                },
+            ]
+        );
+
+        // Case-sensitive and UTF-8 bytes match accurately.
+        assert!(report.find_string("HELLO", SearchScope::Both).is_empty());
+        assert_eq!(
+            report.find_string("é", SearchScope::Both),
+            vec![SearchMatch {
+                offset: 23,
+                side: MatchSide::Left
+            }]
+        );
+
+        // Scope cycling wraps cleanly in both directions.
+        assert_eq!(SearchScope::Both.next(), SearchScope::Left);
+        assert_eq!(SearchScope::Left.next(), SearchScope::Right);
+        assert_eq!(SearchScope::Right.next(), SearchScope::Both);
+        assert_eq!(SearchScope::Both.prev(), SearchScope::Right);
+        assert_eq!(SearchScope::Right.prev(), SearchScope::Left);
+        assert_eq!(SearchScope::Left.prev(), SearchScope::Both);
     }
 }

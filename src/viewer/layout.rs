@@ -1,3 +1,5 @@
+use crate::diff::SearchScope;
+
 /// Axis-aligned cell rectangle in viewport coordinates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rect {
@@ -278,4 +280,16 @@ pub(super) fn offset_digits(max_len: usize) -> usize {
     } else {
         8
     }
+}
+
+/// X column range `[start, end)` of the `[BOTH]` / `[LEFT]` / `[RIGHT]` scope badge
+/// inside the search status bar.
+pub(super) fn search_scope_pill_x(status: Rect, scope: SearchScope) -> Option<(usize, usize)> {
+    if status.is_empty() {
+        return None;
+    }
+    // Layout: " FIND " (6) + " " (1) + "[SCOPE]" (2 + scope.label().len())
+    let start = status.x + 7;
+    let end = start + scope.label().len() + 2;
+    (start < status.right()).then_some((start, end.min(status.right())))
 }
