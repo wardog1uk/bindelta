@@ -1,6 +1,6 @@
 [package]
 name = "bindelta"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "A console-based binary file diff viewer"
 repository = "https://github.com/wardog1uk/bindelta"
