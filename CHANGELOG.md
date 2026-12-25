@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-24-
+### Added
+
+- Ability to swap the left and right files in the interactive terminal viewer (`s` or clicking the `⇄` control between the pane headers), flipping directional diff metadata (`ADD`/`DEL` hunks, size delta, cursor inspector values) and keeping active search highlights and scope aligned with the swapped files.
+
+## [0.2.0] - 2026-12-24
 
 ### Added
 

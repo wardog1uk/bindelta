@@ -201,6 +201,24 @@ impl Layout {
         ascii_start + byte_col
     }
 
+    /// Viewport cell `(x, y)` of the swap control (`⇄`) in the central gutter
+    /// header, or `None` when the panes are too small to draw borders.
+    pub(super) fn swap_indicator_pos(&self) -> Option<(usize, usize)> {
+        if self.gutter.is_empty() || self.gutter.h < 2 || self.left_pane.w < 4 {
+            return None;
+        }
+        Some((self.gutter.x + usize::from(self.wide_gutter), self.gutter.y))
+    }
+
+    /// Whether 0-based viewport cell `(col, row)` hits the clickable swap control
+    /// in the central gutter header.
+    pub(super) fn is_swap_hit(&self, col: usize, row: usize) -> bool {
+        self.swap_indicator_pos().is_some()
+            && row == self.gutter.y
+            && col >= self.gutter.x
+            && col < self.gutter.right()
+    }
+
     /// Visible data row index (`0..self.body_rows`) at viewport row `y` within `pane`.
     pub(super) fn data_row_at_y(&self, pane: Rect, y: usize) -> Option<usize> {
         let inner = pane.inner();

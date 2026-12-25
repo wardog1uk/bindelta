@@ -237,6 +237,9 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
                             Some(SessionCommand::OpenSearch) => {
                                 dirty |= viewer.open_search();
                             }
+                            Some(SessionCommand::SwapSides) => {
+                                dirty |= viewer.swap_sides();
+                            }
                             Some(SessionCommand::Navigate(nav)) => {
                                 dirty |= viewer.navigate(nav);
                             }
@@ -373,6 +376,7 @@ enum SessionCommand {
     Exit,
     Escape,
     OpenSearch,
+    SwapSides,
     Navigate(Navigation),
 }
 
@@ -387,6 +391,7 @@ fn map_key(key: Key) -> Option<SessionCommand> {
         Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') => Some(SessionCommand::Exit),
         Key::Escape => Some(SessionCommand::Escape),
         Key::Char('/') | Key::Ctrl('f' | 'F') => Some(SessionCommand::OpenSearch),
+        Key::Char('s' | 'S') => Some(SessionCommand::SwapSides),
         Key::Left | Key::Char('h' | 'H') => {
             Some(SessionCommand::Navigate(Navigation::MoveBytes(-1)))
         }
@@ -946,5 +951,85 @@ mod tests {
         );
         run_session_with(&mut fake_ctrl_c, &mut viewer).unwrap();
         assert_eq!(fake_ctrl_c.writes.last().unwrap().as_bytes(), ANSI_EXIT);
+    }
+
+    #[test]
+    fn session_swaps_files_via_key_and_gutter_click_without_triggering_while_searching() {
+        let left = b"alpha_only_text\x00".to_vec();
+        let right = b"beta_text_here!!\xAA\xBB".to_vec();
+        let report = DiffReport::compute(
+            FileData::from_bytes("left.bin", left),
+            FileData::from_bytes("right.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+
+        // Locate the rendered `⇄` cell on the initial frame.
+        let initial = viewer.render_frame();
+        let (swap_col, swap_row) = initial
+            .split('\n')
+            .enumerate()
+            .find_map(|(row, line)| {
+                let mut plain = String::new();
+                let mut chars = line.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\x1b' && chars.peek() == Some(&'[') {
+                        chars.next();
+                        for esc in chars.by_ref() {
+                            if ('@'..='~').contains(&esc) {
+                                break;
+                            }
+                        }
+                    } else {
+                        plain.push(c);
+                    }
+                }
+                let idx = plain.find('⇄')?;
+                Some((plain[..idx].chars().count(), row))
+            })
+            .expect("swap glyph in initial frame");
+
+        let mut fake = FakeTerminal::new(
+            (120, 24),
+            [
+                // Press 's' -> swaps left.bin and right.bin with a partial redraw.
+                vec![TerminalEvent::Key(Key::Char('s'))],
+                // Press 'S' -> swaps back to original order.
+                vec![TerminalEvent::Key(Key::Char('S'))],
+                // Click `⇄` -> swaps again so right.bin is on the LEFT.
+                vec![TerminalEvent::Mouse(MouseEvent::LeftDown {
+                    col: swap_col,
+                    row: swap_row,
+                })],
+                // Open search and type 's': must insert 's' rather than swapping sides.
+                vec![
+                    TerminalEvent::Key(Key::Char('/')),
+                    TerminalEvent::Key(Key::Char('s')),
+                    TerminalEvent::Key(Key::Escape),
+                ],
+                vec![TerminalEvent::Key(Key::Char('q'))],
+            ],
+        );
+
+        run_session_with(&mut fake, &mut viewer).unwrap();
+
+        // Write 2 is the first 's' swap: partial redraw (no clear), flipped pane headers & delta.
+        assert!(!fake.writes[2].contains("\x1b[2J"));
+        assert!(fake.writes[2].contains("LEFT · right.bin"));
+        assert!(fake.writes[2].contains("RIGHT · left.bin"));
+        assert!(fake.writes[2].contains("-2 B"));
+
+        // Write 3 is 'S' swapping back.
+        assert!(fake.writes[3].contains("LEFT · left.bin"));
+        assert!(fake.writes[3].contains("+2 B"));
+
+        // Write 4 is clicking `⇄` swapping again.
+        assert!(fake.writes[4].contains("LEFT · right.bin"));
+        assert!(fake.writes[4].contains("-2 B"));
+
+        // Final frame after searching 's' and cancelling still has right.bin on the LEFT.
+        let final_frame = viewer.render_frame();
+        assert!(final_frame.contains("LEFT · right.bin"));
+        assert!(final_frame.contains("RIGHT · left.bin"));
+        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
     }
 }

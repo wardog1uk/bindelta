@@ -100,6 +100,15 @@ impl SearchScope {
             Self::Right => "RIGHT",
         }
     }
+
+    /// Flip left/right orientation (`Left <-> Right`, keeping `Both` unchanged).
+    pub const fn swap(self) -> Self {
+        match self {
+            Self::Both => Self::Both,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
 }
 
 /// Which file side(s) matched a search query at a given offset.
@@ -126,6 +135,15 @@ impl MatchSide {
             Self::Left => "L",
             Self::Right => "R",
             Self::Both => "L+R",
+        }
+    }
+
+    /// Flip left/right orientation (`Left <-> Right`, keeping `Both` unchanged).
+    pub const fn swap(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Both => Self::Both,
         }
     }
 }
@@ -221,6 +239,21 @@ impl DiffReport {
     /// Maximum byte length across both files.
     pub fn max_len(&self) -> usize {
         self.left.bytes.len().max(self.right.bytes.len())
+    }
+
+    /// Swap the left and right files in place, flipping directional metadata
+    /// (`size_delta`, `Add`/`Del` hunk kinds, and added/deleted counts).
+    pub fn swap_sides(&mut self) {
+        std::mem::swap(&mut self.left, &mut self.right);
+        self.size_delta = -self.size_delta;
+        std::mem::swap(&mut self.counts.added, &mut self.counts.deleted);
+        for hunk in &mut self.hunks {
+            hunk.kind = match hunk.kind {
+                HunkKind::Add => HunkKind::Del,
+                HunkKind::Del => HunkKind::Add,
+                other => other,
+            };
+        }
     }
 
     /// Byte-level relationship at `offset`.
@@ -881,5 +914,84 @@ mod tests {
         assert_eq!(SearchScope::Both.prev(), SearchScope::Right);
         assert_eq!(SearchScope::Right.prev(), SearchScope::Left);
         assert_eq!(SearchScope::Left.prev(), SearchScope::Both);
+
+        // Orientation swap helpers flip Left <-> Right while keeping Both intact.
+        assert_eq!(SearchScope::Both.swap(), SearchScope::Both);
+        assert_eq!(SearchScope::Left.swap(), SearchScope::Right);
+        assert_eq!(SearchScope::Right.swap(), SearchScope::Left);
+        assert_eq!(MatchSide::Left.swap(), MatchSide::Right);
+        assert_eq!(MatchSide::Right.swap(), MatchSide::Left);
+        assert_eq!(MatchSide::Both.swap(), MatchSide::Both);
+    }
+
+    #[test]
+    fn swap_sides_matches_recomputed_reversed_report_and_is_an_involution() {
+        let mut left_bytes = vec![0u8; 64];
+        left_bytes[16..28].copy_from_slice(b"version 1.0!");
+        let mut right_bytes = left_bytes.clone();
+        // MOD hunk at 2
+        right_bytes[2] = 0xFF;
+        // STR hunk at 24..28
+        right_bytes[24..28].copy_from_slice(b"2.4?");
+        // Mixed MOD+EOF-crossing hunk (modified at 62, appended at 64..66)
+        right_bytes[62] = 0x77;
+        right_bytes.extend_from_slice(&[0xAA, 0xBB]);
+        // Separate pure ADD hunk after gap > 8 (indices 75..79)
+        right_bytes.resize(79, 0x00);
+        right_bytes[75..79].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let cases = vec![
+            (
+                FileData::from_bytes("orig.bin", left_bytes),
+                FileData::from_bytes("mod.bin", right_bytes),
+            ),
+            (
+                FileData::from_bytes("empty.bin", Vec::new()),
+                FileData::from_bytes("nonempty.bin", vec![1, 2, 3]),
+            ),
+            (
+                FileData::from_bytes("same_a.bin", vec![9; 16]),
+                FileData::from_bytes("same_b.bin", vec![9; 16]),
+            ),
+            (
+                FileData::from_bytes("e1.bin", Vec::new()),
+                FileData::from_bytes("e2.bin", Vec::new()),
+            ),
+        ];
+
+        for (left, right) in cases {
+            let original = DiffReport::compute(left.clone(), right.clone());
+            let expected_reversed = DiffReport::compute(right, left);
+
+            let mut swapped = original.clone();
+            swapped.swap_sides();
+
+            assert_eq!(swapped.left.name, expected_reversed.left.name);
+            assert_eq!(swapped.right.name, expected_reversed.right.name);
+            assert_eq!(swapped.left.bytes, expected_reversed.left.bytes);
+            assert_eq!(swapped.right.bytes, expected_reversed.right.bytes);
+            assert_eq!(swapped.left.hash, expected_reversed.left.hash);
+            assert_eq!(swapped.right.hash, expected_reversed.right.hash);
+            assert_eq!(swapped.hunks, expected_reversed.hunks);
+            assert_eq!(swapped.counts, expected_reversed.counts);
+            assert_eq!(
+                swapped.total_changed_bytes,
+                expected_reversed.total_changed_bytes
+            );
+            assert!((swapped.identical_pct - expected_reversed.identical_pct).abs() < f64::EPSILON);
+            assert_eq!(swapped.size_delta, expected_reversed.size_delta);
+
+            for off in 0..=swapped.max_len() {
+                assert_eq!(swapped.inspect(off), expected_reversed.inspect(off));
+            }
+
+            // Swapping a second time restores the exact original report.
+            swapped.swap_sides();
+            assert_eq!(swapped.left.name, original.left.name);
+            assert_eq!(swapped.right.name, original.right.name);
+            assert_eq!(swapped.hunks, original.hunks);
+            assert_eq!(swapped.counts, original.counts);
+            assert_eq!(swapped.size_delta, original.size_delta);
+        }
     }
 }

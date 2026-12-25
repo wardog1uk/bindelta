@@ -470,6 +470,9 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     );
 
     let gutter_x = layout.gutter.x + usize::from(layout.wide_gutter);
+    if let Some((swap_x, swap_y)) = layout.swap_indicator_pos() {
+        canvas.set(swap_x, swap_y, '⇄', Style::new(FG_SKY, BG_CANVAS));
+    }
     if !layout.gutter.is_empty() && layout.gutter.h >= 2 {
         canvas.set(
             gutter_x,
@@ -952,17 +955,24 @@ fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
 
     let badge = Span::bold(" ◆ bindelta ", FG_WHITE).with_bg(BG_BRAND_PILL);
     let full_hint = Span::new(
-        "  ↑/↓ row · ←/→ byte · / find · PgUp/Dn · g/G · n/p hunk · q quit",
+        "  ↑/↓ row · ←/→ byte · / find · s swap · PgUp/Dn · g/G · n/p hunk · q quit",
         FG_MUTED,
     );
-    let compact_hint = Span::new("  ↑↓ · ←→ · / find · n/p hunk · q quit", FG_MUTED);
+    let medium_hint = Span::new(
+        "  ↑/↓ row · ←/→ byte · / find · s swap · g/G · n/p hunk · q quit",
+        FG_MUTED,
+    );
+    let compact_hint = Span::new("  ↑↓ · ←→ · / find · s swap · n/p · q quit", FG_MUTED);
 
     let full = [badge, full_hint];
+    let medium = [badge, medium_hint];
     let compact = [badge, compact_hint];
     let minimal = [badge];
 
     let chosen: &[Span<'_>] = if spans_width(&full) <= layout.status.w {
         &full
+    } else if spans_width(&medium) <= layout.status.w {
+        &medium
     } else if spans_width(&compact) <= layout.status.w {
         &compact
     } else {

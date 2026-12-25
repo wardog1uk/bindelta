@@ -12,7 +12,7 @@
 
 ## Features
 
-- **Side-by-Side Hex & ASCII Diff** — Synchronized dual panes with color-coded modifications, additions, and deletions plus a central diff gutter (`≠` for changed rows, `▶` for the active row).
+- **Side-by-Side Hex & ASCII Diff** — Synchronized dual panes with color-coded modifications, additions, and deletions, one-key file swapping (`s`), plus a central diff gutter (`≠` for changed rows, `▶` for the active row).
 - **Automatic Hunk Classification** — Contiguous changes are grouped and tagged as `MOD` (modified bytes), `STR` (printable ASCII strings), `ADD` (appended bytes), or `DEL` (removed bytes), with one-key jumping between hunks.
 - **Live String Search** — Press `/` or `Ctrl+F` to incrementally search for strings across both files or a single file (`LEFT` / `RIGHT`), with highlighted matches and wrap-around jumping.
 - **Live Cursor Inspector** — Displays the exact byte offset (hex and decimal), left/right byte values (hex, binary on wide screens, and ASCII), XOR mask, differing bit count, and little-endian `u16` / `u32` views.
@@ -109,6 +109,7 @@ When run in an interactive terminal, `bindelta` opens its full-screen viewer and
 | Scroll up / down one page         | <kbd>PgUp</kbd> / <kbd>PgDn</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd> |
 | Jump to start / end of file       | <kbd>g</kbd> / <kbd>Home</kbd> and <kbd>G</kbd> / <kbd>End</kbd>                                 |
 | Jump to next / previous diff hunk | <kbd>n</kbd> / <kbd>Tab</kbd> and <kbd>p</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd>                 |
+| Swap left and right files         | <kbd>s</kbd> or click <kbd>⇄</kbd> between the pane headers                                      |
 | Find string in open files         | <kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>Tab</kbd> toggles `BOTH`/`LEFT`/`RIGHT`, <kbd>↑</kbd>/<kbd>↓</kbd> steps matches, <kbd>Enter</kbd> jumps, <kbd>Esc</kbd> cancels) |
 | Jump to next / previous match     | <kbd>]</kbd> / <kbd>[</kbd>                                                                      |
 | Clear active search / Quit        | <kbd>Esc</kbd> (clears active search, or quits), <kbd>q</kbd>, or <kbd>Ctrl</kbd>+<kbd>C</kbd>   |

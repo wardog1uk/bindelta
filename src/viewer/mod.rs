@@ -217,6 +217,19 @@ impl Viewer {
         true
     }
 
+    /// Swap the left and right files, updating any active search's scope and match
+    /// sides so highlights follow the swapped files while preserving cursor and scroll.
+    pub fn swap_sides(&mut self) -> bool {
+        self.diff.swap_sides();
+        if self.search.active {
+            self.search.scope = self.search.scope.swap();
+            for m in &mut self.search.matches {
+                m.side = m.side.swap();
+            }
+        }
+        true
+    }
+
     /// Apply a pure [`SearchAction`] while the search bar is open.
     ///
     /// Returns `true` when search state, cursor, or scroll changed.
@@ -424,22 +437,26 @@ impl Viewer {
         (self.cursor, self.scroll_row) != prev
     }
 
-    /// Select the byte rendered at 0-based viewport cell `(col, row)`, or toggle the
-    /// search scope badge when clicking it in the search bar.
+    /// Select the byte rendered at 0-based viewport cell `(col, row)`, toggle the
+    /// search scope badge when clicking it in the search bar, or swap the left and
+    /// right files when clicking the `⇄` control between the pane headers.
     ///
-    /// Returns `true` when the cursor or search state changed.
+    /// Returns `true` when the cursor, file order, or search state changed.
     pub fn click(&mut self, col: usize, row: usize) -> bool {
-        if self.search.active {
-            let layout = self.layout();
-            if layout.status.contains(col, row)
-                && let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
-                && col >= start
-                && col < end
-            {
-                self.search.scope = self.search.scope.next();
-                self.refresh_search_matches(self.search.editing);
-                return true;
-            }
+        let layout = self.layout();
+        if self.search.active
+            && layout.status.contains(col, row)
+            && let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
+            && col >= start
+            && col < end
+        {
+            self.search.scope = self.search.scope.next();
+            self.refresh_search_matches(self.search.editing);
+            return true;
+        }
+
+        if layout.is_swap_hit(col, row) {
+            return self.swap_sides();
         }
 
         let Some(offset) = self.byte_offset_at(col, row) else {
@@ -1335,5 +1352,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn swap_sides_flips_panes_summary_inspector_active_search_and_gutter_click() {
+        let mut left = vec![0x20u8; 32];
+        let mut right = vec![0x20u8; 36];
+        left[2..5].copy_from_slice(b"cat");
+        left[10..13].copy_from_slice(b"cat");
+        right[10..13].copy_from_slice(b"cat");
+        right[20..23].copy_from_slice(b"cat");
+        right[32..36].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("orig.bin", left),
+            FileData::from_bytes("mod.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 160, 24);
+        assert_eq!(viewer.cursor(), 2);
+
+        let before_frame = viewer.render_frame();
+        let before_plain = strip_ansi(&before_frame);
+        assert!(before_plain.contains("LEFT · orig.bin"));
+        assert!(before_plain.contains("RIGHT · mod.bin"));
+        assert!(before_plain.contains("+4 B"));
+        assert!(before_plain.contains("ADD:1"));
+        assert!(before_plain.contains("DEL:0"));
+        assert!(before_plain.contains("L:0x63 (01100011 'c') → R:0x20 (00100000 ' ')"));
+        assert!(before_plain.contains("⇄"));
+
+        // Clicking the swap control in the gutter header swaps sides without moving cursor.
+        let layout = viewer.layout();
+        let (swap_x, swap_y) = layout.swap_indicator_pos().expect("swap control visible");
+        assert!(viewer.click(swap_x, swap_y));
+        assert_eq!(viewer.cursor(), 2);
+
+        let after_plain = strip_ansi(&viewer.render_frame());
+        assert!(after_plain.contains("LEFT · mod.bin"));
+        assert!(after_plain.contains("RIGHT · orig.bin"));
+        assert!(after_plain.contains("-4 B"));
+        assert!(after_plain.contains("ADD:0"));
+        assert!(after_plain.contains("DEL:1"));
+        assert!(after_plain.contains("L:0x20 (00100000 ' ') → R:0x63 (01100011 'c')"));
+
+        // Non-header gutter cells do not trigger a swap.
+        assert!(!viewer.click(swap_x, swap_y + 1));
+        assert!(!viewer.click(swap_x, swap_y + 2));
+
+        // Swapping back via swap_sides() restores the exact original ANSI frame.
+        assert!(viewer.swap_sides());
+        assert_eq!(viewer.render_frame(), before_frame);
+
+        // Tail byte inspector flips between EOF+ADD and EOF-DEL.
+        assert!(viewer.navigate(Navigation::JumpEnd));
+        assert_eq!(viewer.cursor(), 35);
+        assert!(strip_ansi(&viewer.render_frame()).contains("EOF+ADD"));
+        assert!(viewer.swap_sides());
+        assert!(strip_ansi(&viewer.render_frame()).contains("EOF-DEL"));
+        assert!(viewer.swap_sides());
+
+        // Active search with BOTH scope flips match sides and moves highlights to the opposite pane.
+        assert!(viewer.navigate(Navigation::JumpStart));
+        assert!(viewer.open_search());
+        for ch in "cat".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert!(viewer.handle_search(SearchAction::Confirm));
+        assert_eq!(viewer.cursor(), 2);
+        assert!(strip_ansi(&viewer.render_frame()).contains("1/3 (L)"));
+
+        assert!(viewer.swap_sides());
+        assert_eq!(viewer.cursor(), 2);
+        let swapped_search_frame = viewer.render_frame();
+        assert!(strip_ansi(&swapped_search_frame).contains("1/3 (R)"));
+        let row_y = layout.left_pane.inner().y + 1;
+        let cells = parse_ansi_cells(swapped_search_frame.split('\n').nth(row_y).unwrap());
+        let left_inner = layout.left_pane.inner();
+        let right_inner = layout.right_pane.inner();
+        // Byte 3 of "cat" is now highlighted on the RIGHT pane instead of LEFT.
+        assert_eq!(
+            cells[layout.hex_byte_x(right_inner, 3)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_ne!(
+            cells[layout.hex_byte_x(left_inner, 3)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_ne!(cells[layout.hex_byte_x(left_inner, 3)].bg, Some(BG_MATCH));
+
+        // Active search with single-file scope flips LEFT <-> RIGHT to follow the swapped file.
+        assert!(viewer.open_search());
+        assert!(viewer.handle_search(SearchAction::NextScope)); // LEFT (mod.bin: 10, 20)
+        for ch in "cat".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert!(viewer.handle_search(SearchAction::Confirm));
+        assert_eq!(viewer.cursor(), 10);
+        assert!(strip_ansi(&viewer.render_frame()).contains("[LEFT]"));
+        assert!(strip_ansi(&viewer.render_frame()).contains("1/2"));
+
+        assert!(viewer.swap_sides());
+        assert_eq!(viewer.cursor(), 10);
+        let flipped_scope_plain = strip_ansi(&viewer.render_frame());
+        assert!(flipped_scope_plain.contains("[RIGHT]"));
+        assert!(flipped_scope_plain.contains("1/2"));
+
+        // Tight 80-col layout (gutter_w == 1) also renders clickable `⇄`.
+        assert!(viewer.clear_search());
+        assert!(viewer.resize(80, 24));
+        let tight_layout = viewer.layout();
+        let (tx, ty) = tight_layout
+            .swap_indicator_pos()
+            .expect("tight swap control");
+        assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · orig.bin"));
+        assert!(viewer.click(tx, ty));
+        assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · mod.bin"));
     }
 }

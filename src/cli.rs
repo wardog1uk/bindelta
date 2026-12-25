@@ -41,6 +41,7 @@ Keybindings:
   PgUp/PgDn, Ctrl+U/D  Scroll by page
   g/Home, G/End        Jump to start or end of file
   n/Tab, p/Shift+Tab   Jump to next or previous diff hunk
+  s, Click ⇄           Swap left and right files
   /, Ctrl+F            Find string (Tab: both/left/right, ↑/↓: match)
   ] / [                Jump to next or previous search match
   q, Esc, Ctrl+C       Clear search / Quit",
