@@ -2,6 +2,9 @@ mod canvas;
 mod layout;
 mod render;
 
+#[cfg(test)]
+pub(crate) use self::canvas::test_ansi;
+
 use crate::diff::{DiffReport, Endianness, SearchMatch, SearchScope, parse_hex_pattern};
 
 use self::layout::{ChromeContext, HitTarget, Layout, PaneSide};
@@ -454,11 +457,21 @@ impl Viewer {
         true
     }
 
+    /// Clear `out` and render a complete static ANSI frame for the current state and
+    /// viewport into it, reusing `out`'s buffer capacity.
+    ///
+    /// Side-effect-free: never mutates scroll or carries interactive diff state.
+    pub fn render_frame_into(&self, out: &mut String) {
+        render::render_frame_into(self, out);
+    }
+
     /// Render a complete static ANSI frame for the current state and viewport.
     ///
     /// Side-effect-free: never mutates scroll or carries interactive diff state.
     pub fn render_frame(&self) -> String {
-        render::render_frame(self)
+        let mut out = String::new();
+        self.render_frame_into(&mut out);
+        out
     }
 
     pub(super) fn endianness(&self) -> Endianness {
@@ -1020,6 +1033,7 @@ impl Viewer {
         let (side, vis_row, byte_col) = self.layout.pane_byte_at(col, row)?;
         self.resolve_pane_byte(side, vis_row, byte_col)
     }
+
     fn diff(&self) -> &DiffReport {
         &self.diff
     }
@@ -3477,5 +3491,47 @@ mod tests {
             Layout::compute(viewer.diff(), 160, 32),
             "cached layout refreshed after swap"
         );
+    }
+
+    #[test]
+    fn render_frame_into_reuses_caller_buffer_and_matches_render_frame() {
+        let left = vec![0x41; 256];
+        let mut right = left.clone();
+        right[4] = 0x42;
+        right[64] = 0x43;
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut viewer = Viewer::new(report.clone(), 120, 32);
+
+        let mut buf = String::from("stale previous frame data");
+        viewer.render_frame_into(&mut buf);
+        assert_eq!(buf, viewer.render_frame());
+
+        let cap = buf.capacity();
+        let ptr = buf.as_ptr();
+        assert!(cap > 0);
+
+        // Subsequent renders at the same viewport reuse the buffer without reallocating.
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
+        viewer.render_frame_into(&mut buf);
+        assert_eq!(buf, viewer.render_frame());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        assert_eq!(viewer.handle_key(Key::Char('?')), InputOutcome::Redraw);
+        viewer.render_frame_into(&mut buf);
+        assert_eq!(buf, viewer.render_frame());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        // Zero-sized viewport clears the buffer while preserving its capacity.
+        let empty_viewport = Viewer::new(report, 0, 0);
+        empty_viewport.render_frame_into(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf, empty_viewport.render_frame());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
     }
 }

@@ -570,6 +570,7 @@ impl Canvas {
 
     /// Emit the entire grid as a single `\n`-joined ANSI frame with minimal SGR delta
     /// transitions and a single `\x1b[0m` reset at the end of each row.
+    #[cfg(test)]
     pub(super) fn into_frame(self) -> String {
         let mut out = String::new();
         self.write_frame(&mut out);
@@ -578,7 +579,7 @@ impl Canvas {
 }
 
 #[cfg(test)]
-pub(super) mod test_ansi {
+pub(crate) mod test_ansi {
     use super::Color;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,8 +590,8 @@ pub(super) mod test_ansi {
         pub bold: bool,
     }
 
-    /// Strip ANSI CSI escape sequences for plain-text assertions in Viewer tests.
-    pub(in crate::viewer) fn strip_ansi(s: &str) -> String {
+    /// Strip ANSI CSI escape sequences for plain-text assertions in tests.
+    pub(crate) fn strip_ansi(s: &str) -> String {
         parse_ansi_cells(s).into_iter().map(|c| c.ch).collect()
     }
 

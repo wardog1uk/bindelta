@@ -164,7 +164,7 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
 
     loop {
         if dirty {
-            guard.present(viewer.size(), viewer.render_frame())?;
+            guard.present_with(viewer.size(), |buf| viewer.render_frame_into(buf))?;
             dirty = false;
         }
 
@@ -215,6 +215,7 @@ struct ScreenGuard<'a, T: Terminal> {
     active: bool,
     prev_size: (usize, usize),
     prev_frame: String,
+    next_frame: String,
     prev_row_lens: Vec<usize>,
     next_row_lens: Vec<usize>,
     patch_buf: String,
@@ -227,6 +228,7 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
             active: true,
             prev_size: (0, 0),
             prev_frame: String::new(),
+            next_frame: String::new(),
             prev_row_lens: Vec::new(),
             next_row_lens: Vec::new(),
             patch_buf: String::new(),
@@ -236,9 +238,24 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
     }
 
     /// Flush a synchronized ANSI patch (full redraw on first frame or resize, or
-    /// changed rows only thereafter) when `next_frame` differs from the previous frame.
-    fn present(&mut self, size: (usize, usize), next_frame: String) -> io::Result<()> {
-        if size.0 == 0 || size.1 == 0 || next_frame.is_empty() {
+    /// changed rows only thereafter) by rendering into the reusable `next_frame`
+    /// buffer and double-buffer swapping on commit.
+    fn present_with(
+        &mut self,
+        size: (usize, usize),
+        render: impl FnOnce(&mut String),
+    ) -> io::Result<()> {
+        if size.0 == 0 || size.1 == 0 {
+            self.prev_size = (0, 0);
+            self.prev_frame.clear();
+            self.next_frame.clear();
+            self.prev_row_lens.clear();
+            return Ok(());
+        }
+
+        self.next_frame.clear();
+        render(&mut self.next_frame);
+        if self.next_frame.is_empty() {
             self.prev_size = (0, 0);
             self.prev_frame.clear();
             self.prev_row_lens.clear();
@@ -249,19 +266,23 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
             || self.prev_size != size
             || !build_row_patch(
                 &self.prev_frame,
-                &next_frame,
+                &self.next_frame,
                 &self.prev_row_lens,
                 &mut self.next_row_lens,
                 &mut self.patch_buf,
             )
         {
-            build_full_redraw(&next_frame, &mut self.next_row_lens, &mut self.patch_buf);
+            build_full_redraw(
+                &self.next_frame,
+                &mut self.next_row_lens,
+                &mut self.patch_buf,
+            );
         }
 
         if !self.patch_buf.is_empty() {
             self.terminal.write_output(self.patch_buf.as_bytes())?;
             self.prev_size = size;
-            self.prev_frame = next_frame;
+            std::mem::swap(&mut self.prev_frame, &mut self.next_frame);
             std::mem::swap(&mut self.prev_row_lens, &mut self.next_row_lens);
         }
         Ok(())
@@ -402,6 +423,7 @@ mod tests {
 
     use super::*;
     use crate::diff::{DiffReport, FileData};
+    use crate::viewer::test_ansi::strip_ansi;
 
     struct FakeTerminal {
         size: (usize, usize),
@@ -759,20 +781,7 @@ mod tests {
             .split('\n')
             .enumerate()
             .find_map(|(row, line)| {
-                let mut plain = String::new();
-                let mut chars = line.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\x1b' && chars.peek() == Some(&'[') {
-                        chars.next();
-                        for esc in chars.by_ref() {
-                            if ('@'..='~').contains(&esc) {
-                                break;
-                            }
-                        }
-                    } else {
-                        plain.push(c);
-                    }
-                }
+                let plain = strip_ansi(line);
                 let idx = plain.find("0000 ")?;
                 let col = plain[..idx].chars().count() + 5; // first hex byte ("41")
                 Some((col, row))
@@ -981,41 +990,63 @@ mod tests {
         {
             let mut guard = ScreenGuard::enter(&mut fake).unwrap();
             guard
-                .present((10, 3), "row0\nrow1\nrow2".to_string())
+                .present_with((10, 3), |buf| buf.push_str("row0\nrow1\nrow2"))
                 .unwrap();
             let cap_after_first = guard.patch_buf.capacity();
             assert!(cap_after_first > 0);
 
-            // Identical frame: no write emitted, capacity preserved.
+            // Identical frame: no write emitted, warms second frame buffer, patch capacity preserved.
             guard
-                .present((10, 3), "row0\nrow1\nrow2".to_string())
+                .present_with((10, 3), |buf| buf.push_str("row0\nrow1\nrow2"))
                 .unwrap();
             assert_eq!(guard.patch_buf.capacity(), cap_after_first);
+            let prev_cap = guard.prev_frame.capacity();
+            let next_cap = guard.next_frame.capacity();
+            let prev_ptr = guard.prev_frame.as_ptr();
+            let next_ptr = guard.next_frame.as_ptr();
+            assert!(prev_cap > 0 && next_cap > 0);
 
-            // Single changed row: partial patch emitted reusing buffer.
+            // Single changed row: partial patch emitted reusing both frame buffers via swap.
             guard
-                .present((10, 3), "row0\nROW1\nrow2".to_string())
+                .present_with((10, 3), |buf| buf.push_str("row0\nROW1\nrow2"))
                 .unwrap();
             assert_eq!(guard.patch_buf.capacity(), cap_after_first);
+            assert_eq!(guard.prev_frame.capacity(), next_cap);
+            assert_eq!(guard.next_frame.capacity(), prev_cap);
+            assert_eq!(guard.prev_frame.as_ptr(), next_ptr);
+            assert_eq!(guard.next_frame.as_ptr(), prev_ptr);
+
+            // Next changed row swaps the two allocations right back with zero reallocation.
+            guard
+                .present_with((10, 3), |buf| buf.push_str("row0\nROW1\nROW2"))
+                .unwrap();
+            assert_eq!(guard.patch_buf.capacity(), cap_after_first);
+            assert_eq!(guard.prev_frame.capacity(), prev_cap);
+            assert_eq!(guard.next_frame.capacity(), next_cap);
+            assert_eq!(guard.prev_frame.as_ptr(), prev_ptr);
+            assert_eq!(guard.next_frame.as_ptr(), next_ptr);
 
             // Row count mismatch at same reported size falls back to full redraw.
-            guard.present((10, 3), "row0\nrow1".to_string()).unwrap();
+            guard
+                .present_with((10, 3), |buf| buf.push_str("row0\nrow1"))
+                .unwrap();
 
             guard.exit().unwrap();
         }
 
-        // Writes: ANSI_ENTER, full redraw, partial patch, fallback full redraw, ANSI_EXIT.
-        assert_eq!(fake.writes.len(), 5);
+        // Writes: ANSI_ENTER, full redraw, 2 partial patches, fallback full redraw, ANSI_EXIT.
+        assert_eq!(fake.writes.len(), 6);
         assert_eq!(
             fake.writes[1],
             "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;1Hrow0\x1b[2;1Hrow1\x1b[3;1Hrow2\x1b[?2026l"
         );
         assert_eq!(fake.writes[2], "\x1b[?2026h\x1b[2;1HROW1\x1b[?2026l");
+        assert_eq!(fake.writes[3], "\x1b[?2026h\x1b[3;1HROW2\x1b[?2026l");
         assert_eq!(
-            fake.writes[3],
+            fake.writes[4],
             "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;1Hrow0\x1b[2;1Hrow1\x1b[?2026l"
         );
-        assert_eq!(fake.writes[4].as_bytes(), ANSI_EXIT);
+        assert_eq!(fake.writes[5].as_bytes(), ANSI_EXIT);
     }
     #[test]
     fn decode_ctrl_byte_maps_c0_letters_and_excludes_special_keys() {

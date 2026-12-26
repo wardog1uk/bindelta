@@ -18,11 +18,13 @@ use super::{DisplayRow, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer}
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Render the full terminal frame for `viewer` as a `\n`-joined exact-width ANSI string.
-pub(super) fn render_frame(viewer: &Viewer) -> String {
+/// Clear `out` and render the full terminal frame for `viewer` into it as a `\n`-joined
+/// exact-width ANSI string, reusing `out`'s buffer allocation.
+pub(super) fn render_frame_into(viewer: &Viewer, out: &mut String) {
     let layout = viewer.layout();
     if layout.width == 0 || layout.height == 0 {
-        return String::new();
+        out.clear();
+        return;
     }
 
     let mut canvas = Canvas::new(layout.width, layout.height, BG_CANVAS);
@@ -44,7 +46,7 @@ pub(super) fn render_frame(viewer: &Viewer) -> String {
         paint_help_modal(&mut canvas, layout);
     }
 
-    canvas.into_frame()
+    canvas.write_frame(out);
 }
 
 fn truncate_plain(s: &str, max_chars: usize) -> Cow<'_, str> {
