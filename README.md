@@ -12,13 +12,12 @@
 
 ## Features
 
-- **Side-by-Side Hex & ASCII Diff** — Synchronized dual panes with color-coded modifications, additions, and deletions, one-key file swapping (`s`), plus a central diff gutter (`≠` for changed rows, `▶` for the active row).
-- **Automatic Hunk Classification** — Contiguous changes are grouped and tagged as `MOD` (modified bytes), `STR` (printable ASCII strings), `ADD` (appended bytes), or `DEL` (removed bytes), with one-key jumping between hunks.
-- **Live String Search** — Press `/` or `Ctrl+F` to incrementally search for strings across both files or a single file (`LEFT` / `RIGHT`), with highlighted matches and wrap-around jumping.
-- **Live Cursor Inspector** — Displays the exact byte offset (hex and decimal), left/right byte values (hex, binary on wide screens, and ASCII), XOR mask, differing bit count, and little-endian `u16` / `u32` views.
-- **File Summary & Metrics** — At-a-glance similarity bar, changed byte count, size delta, Shannon entropy (`H`), and FNV-1a 32-bit hash for each file.
-- **Responsive & Pipe-Friendly** — Resizes cleanly with your terminal window and automatically prints a static snapshot when stdout is redirected or piped.
-- **Zero Dependencies** — Distributed as a single self-contained executable for Linux, macOS, and Windows.
+- **Side-by-Side Hex & ASCII Diff** — Synchronized dual panes with color-coded modifications, additions, and deletions, one-key file swapping (`s`), diff-only folded view (`d`), plus a central diff gutter (`≠` for changed rows, `▶` for the active row).
+- **Interactive Spatial Diff Minimap & Hunk Classification** — Color-coded spatial change map across the entire file (`MOD`, `STR`, `ADD`, `DEL`) with a live cursor indicator and click-to-jump scrubbing, plus one-key jumping between grouped hunks.
+- **Live String & Wildcard Hex Search** — Press `/` or `Ctrl+F` to incrementally search UTF-8 strings (`[STR]`) or hex byte patterns with `??` wildcards (`[HEX]` via `Ctrl+X`, e.g., `DE AD ?? EF`) across both files or a single file (`LEFT` / `RIGHT`), with highlighted matches and wrap-around jumping.
+- **Go-to-Offset & Help Overlay** — Press `:` or `Ctrl+G` to live-jump by hex (`0x1A0`), decimal (`=416`), percentage (`50%`), or hunk number (`h3`), and press `?` anytime for an in-app keybindings & color legend modal.
+- **Live Cursor Inspector** — Displays the exact byte offset (hex and decimal), left/right byte values (hex, binary on wide screens, and ASCII), XOR mask with differing bit count and visual 8-bit diff pattern, signed `i16`, and toggleable little/big-endian (`e` or click `[LE]`/`[BE]`) `u16` / `u32` views.
+- **High-Performance Zero-Dependency Engine** — Word-chunked (`u64`) streaming diff with O(hunks) memory, fused entropy/FNV-1a hashing, SWAR byte search, and allocation-free ANSI row diffing in a single standalone executable.
 
 ---
 
@@ -104,27 +103,31 @@ When run in an interactive terminal, `bindelta` opens its full-screen viewer and
 | :-------------------------------- | :----------------------------------------------------------------------------------------------- |
 | Move cursor up / down one row     | <kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>k</kbd> / <kbd>j</kbd>                                       |
 | Move cursor left / right one byte | <kbd>←</kbd> / <kbd>→</kbd> or <kbd>h</kbd> / <kbd>l</kbd>                                       |
-| Select a byte directly            | Left-click any hex or ASCII byte in either pane                                                  |
+| Select a byte / scrub diff map    | Left-click any hex/ASCII byte or click anywhere on the spatial diff minimap                      |
 | Scroll viewport up / down         | Mouse scroll wheel                                                                               |
 | Scroll up / down one page         | <kbd>PgUp</kbd> / <kbd>PgDn</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd> |
 | Jump to start / end of file       | <kbd>g</kbd> / <kbd>Home</kbd> and <kbd>G</kbd> / <kbd>End</kbd>                                 |
 | Jump to next / previous diff hunk | <kbd>n</kbd> / <kbd>Tab</kbd> and <kbd>p</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd>                 |
+| Go to offset / percent / hunk     | <kbd>:</kbd> or <kbd>Ctrl</kbd>+<kbd>G</kbd> (`0x1A0`, `=416`, `50%`, `h3`, <kbd>Esc</kbd> cancels) |
 | Swap left and right files         | <kbd>s</kbd> or click <kbd>⇄</kbd> between the pane headers                                      |
-| Find string in open files         | <kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>Tab</kbd> toggles `BOTH`/`LEFT`/`RIGHT`, <kbd>↑</kbd>/<kbd>↓</kbd> steps matches, <kbd>Enter</kbd> jumps, <kbd>Esc</kbd> cancels) |
+| Toggle inspector endianness       | <kbd>e</kbd> or click <kbd>[LE]</kbd>/<kbd>[BE]</kbd> in the inspector header                    |
+| Toggle diff-only folded view      | <kbd>d</kbd>                                                                                     |
+| Find string or hex pattern        | <kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>Tab</kbd> scope, <kbd>Ctrl</kbd>+<kbd>X</kbd> `STR`/`HEX` with `??` wildcards, <kbd>↑</kbd>/<kbd>↓</kbd> matches, <kbd>Enter</kbd> jumps, <kbd>Esc</kbd> cancels) |
 | Jump to next / previous match     | <kbd>]</kbd> / <kbd>[</kbd>                                                                      |
-| Clear active search / Quit        | <kbd>Esc</kbd> (clears active search, or quits), <kbd>q</kbd>, or <kbd>Ctrl</kbd>+<kbd>C</kbd>   |
+| Toggle help & color legend modal  | <kbd>?</kbd>                                                                                     |
+| Close overlay / Clear / Quit      | <kbd>Esc</kbd> (closes modal, clears active search, or quits), <kbd>q</kbd>, or <kbd>Ctrl</kbd>+<kbd>C</kbd> |
 
 ---
 
 ## Understanding the Interface
 
-- **Summary Bar (top):** Shows overall byte similarity, total changed bytes (`Δ`), file size difference, and hunk counts by category:
+- **Summary Bar (top):** Shows overall byte similarity, a **clickable spatial diff minimap** plotting hunk hotspots and your live cursor position across the file, total changed bytes (`Δ`), file size difference, and hunk counts by category:
   - `MOD` — Modified binary bytes
   - `STR` — Changes consisting of printable ASCII text
   - `ADD` — Extra bytes present only in the right file
   - `DEL` — Bytes present only in the left file
 - **Left & Right Panes (center):** Display hex offsets, raw bytes, and printable ASCII side by side. The pane footers display each file's **Shannon entropy** (`H=0.00–8.00` bits/byte, useful for spotting compressed or encrypted data) and **FNV-1a 32-bit hash** (`#XXXXXXXX`).
-- **Cursor Inspector (bottom):** Shows the active offset, left-to-right byte transition, `XOR` delta with differing bit count, and little-endian `u16le` / `u32le` integer interpretations starting at the cursor.
+- **Cursor Inspector (bottom):** Shows the active offset, left-to-right byte transition, `XOR` delta with differing bit count (plus an 8-bit visual diff pattern and signed `i16` on wide terminals), and toggleable little- or big-endian (`[LE]` / `[BE]`) `u16` / `u32` integer interpretations starting at the cursor.
 
 ---
 

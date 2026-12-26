@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Ability to swap the left and right files in the interactive terminal viewer (`s` or clicking the `⇄` control between the pane headers), flipping directional diff metadata (`ADD`/`DEL` hunks, size delta, cursor inspector values) and keeping active search highlights and scope aligned with the swapped files.
+- Interactive **Spatial Diff Minimap** in the Summary card mapping hunk hotspots (`MOD`, `STR`, `ADD`, `DEL`) and live cursor position across the full file, with click-to-jump offset scrubbing.
+- **Hex & Wildcard Byte Search** (`[STR]` / `[HEX]` toggle via `Ctrl+X` or clicking the mode pill in the `FIND` bar), supporting hex byte sequences with `??`/`**` wildcards (e.g., `DE AD ?? EF`).
+- **Interactive Go-to-Offset** prompt (`:` or `Ctrl+G`) supporting hex (`0x1A0`, `1A0`), decimal (`=256`, `#256`), percentage (`50%`), and 1-based hunk (`h3`) targets with live cursor preview and `Esc` restore.
+- **Diff-Only Folded View** (`d`) displaying only changed rows with collapsed `··· N unchanged rows ···` dividers for rapid inspection of large binaries with sparse changes.
+- **Endianness Toggle & Upgraded Cursor Inspector** (`e` or clicking `[LE]`/`[BE]` in the inspector title) switching `u16`/`u32` decoding between little-endian and big-endian, plus signed `i16` and an 8-bit visual XOR diff pattern on wide terminals.
+- **Interactive Help & Color Legend Modal** (`?`) floating over a dimmed backdrop, dismissible with `?`, `Esc`, `q`, `Enter`, `Space`, or a mouse click.
+
+### Changed
+
+- Major zero-dependency performance overhaul across diffing, search, and rendering:
+  - Single-pass 64-byte/`u64` word-chunked `DiffReport::compute` streaming directly into O(hunks) memory with O(1) EOF tail handling (~10–12× faster on 16 MiB files).
+  - Fused single-pass unrolled Shannon entropy & FNV-1a 32-bit hashing (~1.4× faster) and 32-byte/SWAR byte search (~5.6× faster).
+  - Direct stack-buffered SGR ANSI emission in `Canvas`, zero-allocation hex row painting, and reusable `ScreenGuard` row-patch buffers (~2.0× faster end-to-end full frames including the spatial minimap and upgraded inspector, ~4.2× faster partial row patches).
 
 ## [0.2.0] - 2026-12-24
 

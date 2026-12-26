@@ -1,4 +1,4 @@
-use crate::diff::SearchScope;
+use crate::diff::{DiffReport, SearchScope};
 
 /// Axis-aligned cell rectangle in viewport coordinates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -74,6 +74,7 @@ pub(super) struct Layout {
     pub wide_summary_sep: bool,
     pub show_inspector_u32: bool,
     pub wide_inspector_bits: bool,
+    pub wide_inspector_extra: bool,
 }
 
 impl Layout {
@@ -110,6 +111,7 @@ impl Layout {
                 wide_summary_sep: false,
                 show_inspector_u32: false,
                 wide_inspector_bits: false,
+                wide_inspector_extra: false,
             };
         }
 
@@ -184,6 +186,7 @@ impl Layout {
             wide_summary_sep: width >= 96,
             show_inspector_u32: width >= 104,
             wide_inspector_bits: width >= 134,
+            wide_inspector_extra: width >= 156,
         }
     }
 
@@ -217,6 +220,71 @@ impl Layout {
             && row == self.gutter.y
             && col >= self.gutter.x
             && col < self.gutter.right()
+    }
+
+    /// X column range `[start, end)` of the clickable `[LE]`/`[BE]` endianness badge
+    /// in the Cursor Inspector card's top border, or `None` when the card is collapsed
+    /// or too narrow to display the badge.
+    pub(super) fn inspector_endian_badge_x(&self) -> Option<(usize, usize)> {
+        let r = self.inspector;
+        if r.is_empty() || r.w < 4 || r.h < 2 {
+            return None;
+        }
+        // Left title is "CURSOR INSPECTOR" (16 chars -> lw = 19).
+        // Compact right title is "[LE]"/"[BE]" (4 chars -> rw = 7).
+        // Border inner width is r.w - 2; badge fits when 19 + 7 <= r.w - 2.
+        if r.w - 2 < 26 {
+            return None;
+        }
+        let inner_end = r.x + r.w - 1;
+        // `Canvas::draw_border_row` places `title_right` followed by " ─" before `╮` at `inner_end`.
+        // The 4-cell "[LE]"/"[BE]" badge is always the trailing element of `title_right`.
+        let end = inner_end - 2;
+        let start = end - 4;
+        Some((start, end))
+    }
+
+    /// Whether 0-based viewport cell `(col, row)` hits the clickable `[LE]`/`[BE]` badge
+    /// in the Cursor Inspector card's top border.
+    pub(super) fn is_endian_badge_hit(&self, col: usize, row: usize) -> bool {
+        row == self.inspector.y
+            && self
+                .inspector_endian_badge_x()
+                .is_some_and(|(start, end)| col >= start && col < end)
+    }
+
+    /// X column range `[start, end)` of the clickable spatial diff minimap bar inside
+    /// the Summary card's body row, or `None` when the summary card is collapsed or too
+    /// narrow to display the bar.
+    pub(super) fn summary_minimap_x(&self, diff: &DiffReport) -> Option<(usize, usize)> {
+        let inner = self.summary.inner();
+        if inner.is_empty() {
+            return None;
+        }
+        let sep_w = if self.wide_summary_sep { 2 } else { 1 };
+        // Left span: " {:.1}%"
+        let left_w = format!(" {:.1}%", diff.identical_pct).len();
+        // Right spans: "{changed}B Δ" + sep + "│" + sep + "MOD:m" + sep + "STR:s" + sep + "ADD:a" + sep + "DEL:d" + " "
+        let right_w = decimal_len(diff.total_changed_bytes)
+            + 3 // "B Δ" (3 display cells)
+            + sep_w
+            + 1 // "│"
+            + sep_w
+            + 4 + decimal_len(diff.counts.modified)
+            + sep_w
+            + 4 + decimal_len(diff.counts.string)
+            + sep_w
+            + 4 + decimal_len(diff.counts.added)
+            + sep_w
+            + 4 + decimal_len(diff.counts.deleted)
+            + 1; // trailing " "
+        let bar_w = inner.w.saturating_sub(left_w + right_w + 2);
+        if bar_w == 0 {
+            return None;
+        }
+        let start = inner.x + left_w + 1;
+        let end = (start + bar_w).min(inner.right());
+        (start < end).then_some((start, end))
     }
 
     /// Visible data row index (`0..self.body_rows`) at viewport row `y` within `pane`.
@@ -310,4 +378,23 @@ pub(super) fn search_scope_pill_x(status: Rect, scope: SearchScope) -> Option<(u
     let start = status.x + 7;
     let end = start + scope.label().len() + 2;
     (start < status.right()).then_some((start, end.min(status.right())))
+}
+
+/// X column range `[start, end)` of the `[STR]` / `[HEX]` search mode badge inside
+/// the search status bar (positioned immediately after the scope badge).
+pub(super) fn search_mode_pill_x(status: Rect, scope: SearchScope) -> Option<(usize, usize)> {
+    let (_, scope_end) = search_scope_pill_x(status, scope)?;
+    // One space after `[SCOPE]`, then `[STR]` / `[HEX]` (5 cells).
+    let start = scope_end + 1;
+    let end = start + 5;
+    (start < status.right()).then_some((start, end.min(status.right())))
+}
+
+const fn decimal_len(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
 }

@@ -494,6 +494,10 @@ fn decode_vt_stream(buf: &[u8], out: &mut Vec<OsEvent>) -> usize {
                 out.push(OsEvent::Key(Key::Ctrl('f')));
                 i += 1;
             }
+            0x07 => {
+                out.push(OsEvent::Key(Key::Ctrl('g')));
+                i += 1;
+            }
             0x0E => {
                 out.push(OsEvent::Key(Key::Ctrl('n')));
                 i += 1;
@@ -504,6 +508,10 @@ fn decode_vt_stream(buf: &[u8], out: &mut Vec<OsEvent>) -> usize {
             }
             0x15 => {
                 out.push(OsEvent::Key(Key::Ctrl('u')));
+                i += 1;
+            }
+            0x18 => {
+                out.push(OsEvent::Key(Key::Ctrl('x')));
                 i += 1;
             }
             b @ 0x20..=0x7E => {
@@ -664,8 +672,14 @@ mod tests {
         assert_eq!(decode(&[0x7F, 0x08]), vec![Key::Backspace, Key::Backspace]);
         assert_eq!(decode(b"\x1b[3~"), vec![Key::Delete]);
         assert_eq!(
-            decode(&[0x06, 0x0E, 0x10]),
-            vec![Key::Ctrl('f'), Key::Ctrl('n'), Key::Ctrl('p')]
+            decode(&[0x06, 0x07, 0x0E, 0x10, 0x18]),
+            vec![
+                Key::Ctrl('f'),
+                Key::Ctrl('g'),
+                Key::Ctrl('n'),
+                Key::Ctrl('p'),
+                Key::Ctrl('x'),
+            ]
         );
         // UTF-8 multi-byte characters decode cleanly and invalid bytes are skipped.
         assert_eq!(

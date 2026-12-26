@@ -36,15 +36,19 @@ Examples:
 Keybindings:
   ↑/↓, k/j             Move cursor by row
   ←/→, h/l             Move cursor by 1 byte
-  Click                Select a byte in either hex or ASCII pane
+  Click                Select a byte, scrub diff map, swap ⇄, or toggle [LE]/[BE]
   Scroll wheel         Scroll viewport up or down
   PgUp/PgDn, Ctrl+U/D  Scroll by page
   g/Home, G/End        Jump to start or end of file
   n/Tab, p/Shift+Tab   Jump to next or previous diff hunk
+  :, Ctrl+G            Go to offset (0x hex, =dec, %, or h# hunk)
   s, Click ⇄           Swap left and right files
-  /, Ctrl+F            Find string (Tab: both/left/right, ↑/↓: match)
+  e, Click [LE]/[BE]   Toggle little-endian / big-endian inspector decoding
+  d                    Toggle diff-only folded view
+  /, Ctrl+F            Find string or hex (Tab: scope, Ctrl+X: STR/HEX, ↑/↓: match)
   ] / [                Jump to next or previous search match
-  q, Esc, Ctrl+C       Clear search / Quit",
+  ?                    Toggle help & color legend overlay
+  q, Esc, Ctrl+C       Close overlay / Clear search / Quit",
         pkg = env!("CARGO_PKG_NAME"),
         ver = env!("CARGO_PKG_VERSION"),
         desc = env!("CARGO_PKG_DESCRIPTION"),

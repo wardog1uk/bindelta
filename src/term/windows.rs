@@ -51,9 +51,11 @@ const VK_DELETE: u16 = 0x2E;
 const VK_C: u16 = 0x43;
 const VK_D: u16 = 0x44;
 const VK_F: u16 = 0x46;
+const VK_G: u16 = 0x47;
 const VK_N: u16 = 0x4E;
 const VK_P: u16 = 0x50;
 const VK_U: u16 = 0x55;
+const VK_X: u16 = 0x58;
 
 const CP_UTF8: u32 = 65001;
 
@@ -261,9 +263,11 @@ fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
         0x03 => return Some(Key::Ctrl('c')),
         0x04 => return Some(Key::Ctrl('d')),
         0x06 => return Some(Key::Ctrl('f')),
+        0x07 => return Some(Key::Ctrl('g')),
         0x0E => return Some(Key::Ctrl('n')),
         0x10 => return Some(Key::Ctrl('p')),
         0x15 => return Some(Key::Ctrl('u')),
+        0x18 => return Some(Key::Ctrl('x')),
         _ => {}
     }
 
@@ -272,9 +276,11 @@ fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
             VK_C => Some(Key::Ctrl('c')),
             VK_D => Some(Key::Ctrl('d')),
             VK_F => Some(Key::Ctrl('f')),
+            VK_G => Some(Key::Ctrl('g')),
             VK_N => Some(Key::Ctrl('n')),
             VK_P => Some(Key::Ctrl('p')),
             VK_U => Some(Key::Ctrl('u')),
+            VK_X => Some(Key::Ctrl('x')),
             _ => None,
         };
     }
@@ -569,12 +575,20 @@ mod tests {
             Some(Key::Ctrl('f'))
         );
         assert_eq!(
+            decode_key_event(&make_key(true, VK_G, 0x07, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('g'))
+        );
+        assert_eq!(
             decode_key_event(&make_key(true, VK_N, 0x0E, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('n'))
         );
         assert_eq!(
             decode_key_event(&make_key(true, VK_P, 0x10, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('p'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(true, VK_X, 0x18, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('x'))
         );
     }
 

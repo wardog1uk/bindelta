@@ -9,10 +9,9 @@ use unix as platform;
 use windows as platform;
 
 use std::env;
-use std::fmt::Write as _;
 use std::io::{self, Write as _};
 
-use crate::viewer::{Navigation, SearchAction, Viewer};
+use crate::viewer::{GotoAction, Navigation, SearchAction, Viewer};
 
 #[cfg(not(windows))]
 const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
@@ -209,7 +208,29 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
                     dirty |= viewer.resize(w, h);
                 }
                 TerminalEvent::Key(key) => {
-                    if viewer.is_searching() {
+                    if viewer.is_help_open() {
+                        match key {
+                            Key::Ctrl('c' | 'C') => {
+                                should_exit = true;
+                                break;
+                            }
+                            Key::Escape | Key::Enter | Key::Char('?' | 'q' | 'Q' | ' ') => {
+                                dirty |= viewer.close_help();
+                            }
+                            _ => {}
+                        }
+                    } else if viewer.is_goto_open() {
+                        match map_goto_key(key) {
+                            Some(GotoKeyCommand::Exit) => {
+                                should_exit = true;
+                                break;
+                            }
+                            Some(GotoKeyCommand::Action(action)) => {
+                                dirty |= viewer.handle_goto(action);
+                            }
+                            None => {}
+                        }
+                    } else if viewer.is_searching() {
                         match map_search_key(key) {
                             Some(SearchKeyCommand::Exit) => {
                                 should_exit = true;
@@ -237,8 +258,20 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
                             Some(SessionCommand::OpenSearch) => {
                                 dirty |= viewer.open_search();
                             }
+                            Some(SessionCommand::OpenGoto) => {
+                                dirty |= viewer.open_goto();
+                            }
                             Some(SessionCommand::SwapSides) => {
                                 dirty |= viewer.swap_sides();
+                            }
+                            Some(SessionCommand::ToggleEndianness) => {
+                                dirty |= viewer.toggle_endianness();
+                            }
+                            Some(SessionCommand::ToggleDiffOnly) => {
+                                dirty |= viewer.toggle_diff_only();
+                            }
+                            Some(SessionCommand::ToggleHelp) => {
+                                dirty |= viewer.toggle_help();
                             }
                             Some(SessionCommand::Navigate(nav)) => {
                                 dirty |= viewer.navigate(nav);
@@ -251,12 +284,13 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
                     MouseEvent::LeftDown { col, row } => {
                         dirty |= viewer.click(col, row);
                     }
-                    MouseEvent::ScrollUp { .. } => {
+                    MouseEvent::ScrollUp { .. } if !viewer.is_help_open() => {
                         dirty |= viewer.navigate(Navigation::ScrollRows(-MOUSE_SCROLL_ROWS));
                     }
-                    MouseEvent::ScrollDown { .. } => {
+                    MouseEvent::ScrollDown { .. } if !viewer.is_help_open() => {
                         dirty |= viewer.navigate(Navigation::ScrollRows(MOUSE_SCROLL_ROWS));
                     }
+                    MouseEvent::ScrollUp { .. } | MouseEvent::ScrollDown { .. } => {}
                 },
             }
         }
@@ -279,6 +313,9 @@ struct ScreenGuard<'a, T: Terminal> {
     active: bool,
     prev_size: (usize, usize),
     prev_frame: String,
+    prev_row_lens: Vec<usize>,
+    next_row_lens: Vec<usize>,
+    patch_buf: String,
 }
 
 impl<'a, T: Terminal> ScreenGuard<'a, T> {
@@ -288,6 +325,9 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
             active: true,
             prev_size: (0, 0),
             prev_frame: String::new(),
+            prev_row_lens: Vec::new(),
+            next_row_lens: Vec::new(),
+            patch_buf: String::new(),
         };
         guard.terminal.write_output(ANSI_ENTER)?;
         Ok(guard)
@@ -299,25 +339,29 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
         if size.0 == 0 || size.1 == 0 || next_frame.is_empty() {
             self.prev_size = (0, 0);
             self.prev_frame.clear();
+            self.prev_row_lens.clear();
             return Ok(());
         }
 
-        if !self.prev_frame.is_empty() && self.prev_size == size && self.prev_frame == next_frame {
-            return Ok(());
+        if self.prev_frame.is_empty()
+            || self.prev_size != size
+            || !build_row_patch(
+                &self.prev_frame,
+                &next_frame,
+                &self.prev_row_lens,
+                &mut self.next_row_lens,
+                &mut self.patch_buf,
+            )
+        {
+            build_full_redraw(&next_frame, &mut self.next_row_lens, &mut self.patch_buf);
         }
 
-        let patch = if self.prev_frame.is_empty() || self.prev_size != size {
-            build_full_redraw(&next_frame)
-        } else {
-            build_row_patch(&self.prev_frame, &next_frame)
-                .unwrap_or_else(|| build_full_redraw(&next_frame))
-        };
-
-        if !patch.is_empty() {
-            self.terminal.write_output(patch.as_bytes())?;
+        if !self.patch_buf.is_empty() {
+            self.terminal.write_output(self.patch_buf.as_bytes())?;
+            self.prev_size = size;
+            self.prev_frame = next_frame;
+            std::mem::swap(&mut self.prev_row_lens, &mut self.next_row_lens);
         }
-        self.prev_size = size;
-        self.prev_frame = next_frame;
         Ok(())
     }
 
@@ -327,40 +371,117 @@ impl<'a, T: Terminal> ScreenGuard<'a, T> {
     }
 }
 
-fn build_full_redraw(frame: &str) -> String {
-    let mut out = String::with_capacity(frame.len() + 64);
-    out.push_str("\x1b[?2026h\x1b[H\x1b[2J");
-    for (idx, line) in frame.split('\n').enumerate() {
-        let _ = write!(out, "\x1b[{};1H{line}", idx + 1);
+#[inline]
+fn push_usize(out: &mut String, mut n: usize) {
+    if n < 10 {
+        out.push((b'0' + n as u8) as char);
+        return;
     }
-    out.push_str("\x1b[?2026l");
-    out
+    if n < 100 {
+        out.push((b'0' + (n / 10) as u8) as char);
+        out.push((b'0' + (n % 10) as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    for &b in &buf[idx..] {
+        out.push(b as char);
+    }
 }
 
-fn build_row_patch(prev_frame: &str, next_frame: &str) -> Option<String> {
-    let mut prev_lines = prev_frame.split('\n');
-    let mut next_lines = next_frame.split('\n');
-    let mut body = String::new();
-    let mut row = 1usize;
+fn build_full_redraw(frame: &str, row_lens: &mut Vec<usize>, out: &mut String) {
+    out.clear();
+    row_lens.clear();
+    let needed = frame.len() + 512;
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
+    out.push_str("\x1b[?2026h\x1b[H\x1b[2J");
+    for (idx, line) in frame.split('\n').enumerate() {
+        row_lens.push(line.len());
+        out.push_str("\x1b[");
+        push_usize(out, idx + 1);
+        out.push_str(";1H");
+        out.push_str(line);
+    }
+    out.push_str("\x1b[?2026l");
+}
 
-    loop {
-        match (prev_lines.next(), next_lines.next()) {
-            (Some(prev), Some(next)) => {
-                if prev != next {
-                    let _ = write!(body, "\x1b[{row};1H{next}");
-                }
-                row += 1;
-            }
-            (None, None) => break,
-            _ => return None,
+fn build_row_patch(
+    prev_frame: &str,
+    next_frame: &str,
+    prev_row_lens: &[usize],
+    next_row_lens: &mut Vec<usize>,
+    out: &mut String,
+) -> bool {
+    out.clear();
+    next_row_lens.clear();
+    let total_rows = prev_row_lens.len();
+    if total_rows == 0 {
+        return false;
+    }
+
+    let p = prev_frame.as_bytes();
+    let n = next_frame.as_bytes();
+    let mut p_pos = 0usize;
+    let mut n_pos = 0usize;
+    let mut has_changes = false;
+
+    for (idx, &p_len) in prev_row_lens.iter().enumerate() {
+        let is_last = idx + 1 == total_rows;
+        let prev_line = &p[p_pos..p_pos + p_len];
+
+        // Fast path: check delimiter and compare bytes directly against cached row length,
+        // avoiding any `\n` scan on unchanged rows in both prev_frame and next_frame.
+        let end = n_pos + p_len;
+        let same_delim = if is_last {
+            end == n.len()
+        } else {
+            n.get(end) == Some(&b'\n')
+        };
+        if same_delim && &n[n_pos..end] == prev_line {
+            next_row_lens.push(p_len);
+            let step = p_len + usize::from(!is_last);
+            p_pos += step;
+            n_pos += step;
+            continue;
         }
+
+        // Slow path: row differs or row count mismatched.
+        let n_rel_nl = n[n_pos..].iter().position(|&b| b == b'\n');
+        let n_len = match (is_last, n_rel_nl) {
+            (false, Some(len)) => len,
+            (true, None) => n.len() - n_pos,
+            _ => {
+                out.clear();
+                next_row_lens.clear();
+                return false;
+            }
+        };
+
+        if !has_changes {
+            out.push_str("\x1b[?2026h");
+            has_changes = true;
+        }
+        out.push_str("\x1b[");
+        push_usize(out, idx + 1);
+        out.push_str(";1H");
+        out.push_str(&next_frame[n_pos..n_pos + n_len]);
+
+        next_row_lens.push(n_len);
+        p_pos += p_len + usize::from(!is_last);
+        n_pos += n_len + usize::from(!is_last);
     }
 
-    if body.is_empty() {
-        Some(String::new())
-    } else {
-        Some(format!("\x1b[?2026h{body}\x1b[?2026l"))
+    if has_changes {
+        out.push_str("\x1b[?2026l");
     }
+    true
 }
 
 impl<T: Terminal> Drop for ScreenGuard<'_, T> {
@@ -376,7 +497,11 @@ enum SessionCommand {
     Exit,
     Escape,
     OpenSearch,
+    OpenGoto,
     SwapSides,
+    ToggleEndianness,
+    ToggleDiffOnly,
+    ToggleHelp,
     Navigate(Navigation),
 }
 
@@ -385,13 +510,22 @@ enum SearchKeyCommand {
     Action(SearchAction),
 }
 
+enum GotoKeyCommand {
+    Exit,
+    Action(GotoAction),
+}
+
 /// Single cross-platform keymap translating normalized [`Key`]s into session or navigation commands.
 fn map_key(key: Key) -> Option<SessionCommand> {
     match key {
         Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') => Some(SessionCommand::Exit),
         Key::Escape => Some(SessionCommand::Escape),
         Key::Char('/') | Key::Ctrl('f' | 'F') => Some(SessionCommand::OpenSearch),
+        Key::Char(':') | Key::Ctrl('g' | 'G') => Some(SessionCommand::OpenGoto),
         Key::Char('s' | 'S') => Some(SessionCommand::SwapSides),
+        Key::Char('e' | 'E') => Some(SessionCommand::ToggleEndianness),
+        Key::Char('d' | 'D') => Some(SessionCommand::ToggleDiffOnly),
+        Key::Char('?') => Some(SessionCommand::ToggleHelp),
         Key::Left | Key::Char('h' | 'H') => {
             Some(SessionCommand::Navigate(Navigation::MoveBytes(-1)))
         }
@@ -414,7 +548,7 @@ fn map_key(key: Key) -> Option<SessionCommand> {
     }
 }
 
-/// Keymap active while the interactive string search prompt is open.
+/// Keymap active while the interactive string/hex search prompt is open.
 fn map_search_key(key: Key) -> Option<SearchKeyCommand> {
     match key {
         Key::Ctrl('c' | 'C') => Some(SearchKeyCommand::Exit),
@@ -423,6 +557,7 @@ fn map_search_key(key: Key) -> Option<SearchKeyCommand> {
         Key::Backspace => Some(SearchKeyCommand::Action(SearchAction::Backspace)),
         Key::Delete => Some(SearchKeyCommand::Action(SearchAction::Delete)),
         Key::Ctrl('u' | 'U') => Some(SearchKeyCommand::Action(SearchAction::ClearInput)),
+        Key::Ctrl('x' | 'X') => Some(SearchKeyCommand::Action(SearchAction::ToggleMode)),
         Key::Left => Some(SearchKeyCommand::Action(SearchAction::MoveInputLeft)),
         Key::Right => Some(SearchKeyCommand::Action(SearchAction::MoveInputRight)),
         Key::Home => Some(SearchKeyCommand::Action(SearchAction::MoveInputHome)),
@@ -432,6 +567,24 @@ fn map_search_key(key: Key) -> Option<SearchKeyCommand> {
         Key::Down | Key::Ctrl('n' | 'N') => Some(SearchKeyCommand::Action(SearchAction::NextMatch)),
         Key::Up | Key::Ctrl('p' | 'P') => Some(SearchKeyCommand::Action(SearchAction::PrevMatch)),
         Key::Char(ch) => Some(SearchKeyCommand::Action(SearchAction::InsertChar(ch))),
+        _ => None,
+    }
+}
+
+/// Keymap active while the interactive go-to-offset prompt is open.
+fn map_goto_key(key: Key) -> Option<GotoKeyCommand> {
+    match key {
+        Key::Ctrl('c' | 'C') => Some(GotoKeyCommand::Exit),
+        Key::Escape => Some(GotoKeyCommand::Action(GotoAction::Cancel)),
+        Key::Enter => Some(GotoKeyCommand::Action(GotoAction::Confirm)),
+        Key::Backspace => Some(GotoKeyCommand::Action(GotoAction::Backspace)),
+        Key::Delete => Some(GotoKeyCommand::Action(GotoAction::Delete)),
+        Key::Ctrl('u' | 'U') => Some(GotoKeyCommand::Action(GotoAction::ClearInput)),
+        Key::Left => Some(GotoKeyCommand::Action(GotoAction::MoveInputLeft)),
+        Key::Right => Some(GotoKeyCommand::Action(GotoAction::MoveInputRight)),
+        Key::Home => Some(GotoKeyCommand::Action(GotoAction::MoveInputHome)),
+        Key::End => Some(GotoKeyCommand::Action(GotoAction::MoveInputEnd)),
+        Key::Char(ch) => Some(GotoKeyCommand::Action(GotoAction::InsertChar(ch))),
         _ => None,
     }
 }
@@ -618,7 +771,7 @@ mod tests {
             (120, 32),
             [
                 // Unmapped key produces no redraw.
-                vec![TerminalEvent::Key(Key::Char('?'))],
+                vec![TerminalEvent::Key(Key::Char('~'))],
                 // Three moves in one batch advance cursor by 3 with one diff write.
                 vec![
                     TerminalEvent::Key(Key::Right),
@@ -1030,6 +1183,276 @@ mod tests {
         let final_frame = viewer.render_frame();
         assert!(final_frame.contains("LEFT · right.bin"));
         assert!(final_frame.contains("RIGHT · left.bin"));
+        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
+    }
+
+    #[test]
+    fn push_usize_matches_display_across_edge_values() {
+        let values = [
+            0,
+            1,
+            9,
+            10,
+            11,
+            48,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            65_535,
+            usize::MAX,
+        ];
+        let mut out = String::new();
+        for &v in &values {
+            out.clear();
+            push_usize(&mut out, v);
+            assert_eq!(out, v.to_string(), "mismatch for {v}");
+        }
+    }
+
+    #[test]
+    fn fast_full_redraw_and_row_patch_match_reference_byte_for_byte() {
+        use std::fmt::Write as _;
+
+        fn ref_full_redraw(frame: &str) -> String {
+            let mut out = String::new();
+            out.push_str("\x1b[?2026h\x1b[H\x1b[2J");
+            for (idx, line) in frame.split('\n').enumerate() {
+                let _ = write!(out, "\x1b[{};1H{line}", idx + 1);
+            }
+            out.push_str("\x1b[?2026l");
+            out
+        }
+
+        fn ref_row_patch(prev_frame: &str, next_frame: &str) -> Option<String> {
+            let mut prev_lines = prev_frame.split('\n');
+            let mut next_lines = next_frame.split('\n');
+            let mut body = String::new();
+            let mut row = 1usize;
+            loop {
+                match (prev_lines.next(), next_lines.next()) {
+                    (Some(prev), Some(next)) => {
+                        if prev != next {
+                            let _ = write!(body, "\x1b[{row};1H{next}");
+                        }
+                        row += 1;
+                    }
+                    (None, None) => break,
+                    _ => return None,
+                }
+            }
+            if body.is_empty() {
+                Some(String::new())
+            } else {
+                Some(format!("\x1b[?2026h{body}\x1b[?2026l"))
+            }
+        }
+
+        // Build a 120-row frame to cover 1-, 2-, and 3-digit ANSI row coordinates.
+        let rows: Vec<String> = (0..120)
+            .map(|r| format!("\x1b[38;2;228;232;245mrow-{r:03}\x1b[0m"))
+            .collect();
+        let frame_a = rows.join("\n");
+
+        let mut buf = String::from("stale");
+        let mut lens_a = Vec::new();
+        let mut lens_b = Vec::new();
+        build_full_redraw(&frame_a, &mut lens_a, &mut buf);
+        assert_eq!(buf, ref_full_redraw(&frame_a));
+
+        // Identical frames emit an empty patch.
+        assert!(build_row_patch(
+            &frame_a,
+            &frame_a,
+            &lens_a,
+            &mut lens_b,
+            &mut buf
+        ));
+        assert!(buf.is_empty());
+        assert_eq!(Some(buf.clone()), ref_row_patch(&frame_a, &frame_a));
+
+        // 2 changed rows (row 1 and row 105), including varying row lengths.
+        let mut rows_b = rows.clone();
+        rows_b[0] = "\x1b[1;38;2;125;207;255mrow-000-edited\x1b[0m".to_string();
+        rows_b[104] = "\x1b[38;2;247;118;142mrow-104-edited\x1b[0m".to_string();
+        let frame_b = rows_b.join("\n");
+
+        assert!(build_row_patch(
+            &frame_a,
+            &frame_b,
+            &lens_a,
+            &mut lens_b,
+            &mut buf
+        ));
+        assert_eq!(Some(buf.clone()), ref_row_patch(&frame_a, &frame_b));
+
+        // Patching back from frame_b to frame_a using updated lens_b also matches exactly.
+        let mut lens_back = Vec::new();
+        assert!(build_row_patch(
+            &frame_b,
+            &frame_a,
+            &lens_b,
+            &mut lens_back,
+            &mut buf
+        ));
+        assert_eq!(Some(buf.clone()), ref_row_patch(&frame_b, &frame_a));
+        assert_eq!(lens_back, lens_a);
+
+        // Row count mismatch (fewer rows AND more rows) returns false and clears buffer.
+        let shorter = rows[..10].join("\n");
+        assert!(!build_row_patch(
+            &frame_a,
+            &shorter,
+            &lens_a,
+            &mut lens_b,
+            &mut buf
+        ));
+        assert!(buf.is_empty());
+        assert_eq!(ref_row_patch(&frame_a, &shorter), None);
+
+        let longer = format!("{frame_a}\nextra-row");
+        assert!(!build_row_patch(
+            &frame_a,
+            &longer,
+            &lens_a,
+            &mut lens_b,
+            &mut buf
+        ));
+        assert!(buf.is_empty());
+        assert_eq!(ref_row_patch(&frame_a, &longer), None);
+
+        // Last-row-only edit matches reference byte-for-byte.
+        let mut rows_last = rows.clone();
+        rows_last[119] = "\x1b[38;2;158;206;106mlast-row-changed\x1b[0m".to_string();
+        let frame_last = rows_last.join("\n");
+        assert!(build_row_patch(
+            &frame_a,
+            &frame_last,
+            &lens_a,
+            &mut lens_b,
+            &mut buf
+        ));
+        assert_eq!(Some(buf.clone()), ref_row_patch(&frame_a, &frame_last));
+    }
+
+    #[test]
+    fn screen_guard_reuses_patch_buffer_and_falls_back_on_row_count_mismatch() {
+        let mut fake = FakeTerminal::new((10, 3), []);
+        {
+            let mut guard = ScreenGuard::enter(&mut fake).unwrap();
+            guard
+                .present((10, 3), "row0\nrow1\nrow2".to_string())
+                .unwrap();
+            let cap_after_first = guard.patch_buf.capacity();
+            assert!(cap_after_first > 0);
+
+            // Identical frame: no write emitted, capacity preserved.
+            guard
+                .present((10, 3), "row0\nrow1\nrow2".to_string())
+                .unwrap();
+            assert_eq!(guard.patch_buf.capacity(), cap_after_first);
+
+            // Single changed row: partial patch emitted reusing buffer.
+            guard
+                .present((10, 3), "row0\nROW1\nrow2".to_string())
+                .unwrap();
+            assert_eq!(guard.patch_buf.capacity(), cap_after_first);
+
+            // Row count mismatch at same reported size falls back to full redraw.
+            guard.present((10, 3), "row0\nrow1".to_string()).unwrap();
+
+            guard.exit().unwrap();
+        }
+
+        // Writes: ANSI_ENTER, full redraw, partial patch, fallback full redraw, ANSI_EXIT.
+        assert_eq!(fake.writes.len(), 5);
+        assert_eq!(
+            fake.writes[1],
+            "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;1Hrow0\x1b[2;1Hrow1\x1b[3;1Hrow2\x1b[?2026l"
+        );
+        assert_eq!(fake.writes[2], "\x1b[?2026h\x1b[2;1HROW1\x1b[?2026l");
+        assert_eq!(
+            fake.writes[3],
+            "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;1Hrow0\x1b[2;1Hrow1\x1b[?2026l"
+        );
+        assert_eq!(fake.writes[4].as_bytes(), ANSI_EXIT);
+    }
+
+    #[test]
+    fn session_handles_goto_hex_search_diff_only_endianness_and_help_modal() {
+        let mut left = vec![0x00u8; 256];
+        let mut right = left.clone();
+        left[16..20].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        right[16..20].copy_from_slice(&[0xDE, 0x11, 0xBE, 0xEF]);
+        right[200] = 0x77;
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+        assert_eq!(viewer.cursor(), 17); // first differing byte
+
+        let mut fake = FakeTerminal::new(
+            (120, 24),
+            [
+                // Open help with '?', ignore scroll behind modal, close with Esc.
+                vec![TerminalEvent::Key(Key::Char('?'))],
+                vec![TerminalEvent::Mouse(MouseEvent::ScrollDown {
+                    col: 10,
+                    row: 10,
+                })],
+                vec![TerminalEvent::Key(Key::Escape)],
+                // Toggle endianness with 'e' -> BE.
+                vec![TerminalEvent::Key(Key::Char('e'))],
+                // Toggle diff-only with 'd' -> shows fold dividers.
+                vec![TerminalEvent::Key(Key::Char('d'))],
+                // Open go-to-offset with ':', type "=200", confirm -> jumps to 200.
+                vec![
+                    TerminalEvent::Key(Key::Char(':')),
+                    TerminalEvent::Key(Key::Char('=')),
+                    TerminalEvent::Key(Key::Char('2')),
+                    TerminalEvent::Key(Key::Char('0')),
+                    TerminalEvent::Key(Key::Char('0')),
+                    TerminalEvent::Key(Key::Enter),
+                ],
+                // Open search with '/', switch to HEX with Ctrl+X, search "DE ?? BE EF", confirm.
+                vec![
+                    TerminalEvent::Key(Key::Char('/')),
+                    TerminalEvent::Key(Key::Ctrl('x')),
+                    TerminalEvent::Key(Key::Char('D')),
+                    TerminalEvent::Key(Key::Char('E')),
+                    TerminalEvent::Key(Key::Char(' ')),
+                    TerminalEvent::Key(Key::Char('?')),
+                    TerminalEvent::Key(Key::Char('?')),
+                    TerminalEvent::Key(Key::Char(' ')),
+                    TerminalEvent::Key(Key::Char('B')),
+                    TerminalEvent::Key(Key::Char('E')),
+                    TerminalEvent::Key(Key::Char(' ')),
+                    TerminalEvent::Key(Key::Char('E')),
+                    TerminalEvent::Key(Key::Char('F')),
+                    TerminalEvent::Key(Key::Enter),
+                ],
+                vec![TerminalEvent::Key(Key::Char('q'))],
+            ],
+        );
+
+        run_session_with(&mut fake, &mut viewer).unwrap();
+
+        assert!(!viewer.is_help_open());
+        assert!(!viewer.is_goto_open());
+        assert_eq!(viewer.cursor(), 16);
+        assert!(
+            fake.writes
+                .iter()
+                .any(|w| w.contains("KEYBINDINGS & LEGEND"))
+        );
+        assert!(fake.writes.iter().any(|w| w.contains("[BE]")));
+        assert!(fake.writes.iter().any(|w| w.contains("[DIFF ONLY]")));
+        assert!(fake.writes.iter().any(|w| w.contains("unchanged row")));
+        assert!(fake.writes.iter().any(|w| w.contains("[HEX]")));
+        assert!(fake.writes.iter().any(|w| w.contains("1/1 (L+R)")));
         assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
     }
 }

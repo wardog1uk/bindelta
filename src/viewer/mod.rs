@@ -2,9 +2,9 @@ mod canvas;
 mod layout;
 mod render;
 
-use crate::diff::{DiffReport, SearchMatch, SearchScope};
+use crate::diff::{DiffReport, SearchMatch, SearchScope, parse_hex_pattern};
 
-use self::layout::{Layout, search_scope_pill_x};
+use self::layout::{Layout, search_mode_pill_x, search_scope_pill_x};
 
 /// Pure diff-viewing navigation commands handled by a [`Viewer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +35,213 @@ pub enum SearchAction {
     MoveInputEnd,
     NextScope,
     PrevScope,
+    ToggleMode,
     NextMatch,
     PrevMatch,
     Confirm,
     Cancel,
+}
+
+/// Interpretation of the interactive search query (`STR` UTF-8 text or `HEX` byte pattern).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    #[default]
+    String,
+    Hex,
+}
+
+impl SearchMode {
+    /// Toggle between UTF-8 string search and wildcard hex byte search.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::String => Self::Hex,
+            Self::Hex => Self::String,
+        }
+    }
+
+    /// Short display label for the search bar mode pill (`"STR"` / `"HEX"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::String => "STR",
+            Self::Hex => "HEX",
+        }
+    }
+}
+
+/// A virtual row rendered in diff-only folded view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DisplayRow {
+    /// Actual file row index (`base = row_idx * stride`).
+    Data(usize),
+    /// Collapsed run of unchanged rows between diff regions.
+    Fold { skipped_rows: usize },
+}
+
+/// Pure go-to-offset prompt editing actions handled by a [`Viewer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GotoAction {
+    InsertChar(char),
+    Backspace,
+    Delete,
+    ClearInput,
+    MoveInputLeft,
+    MoveInputRight,
+    MoveInputHome,
+    MoveInputEnd,
+    Confirm,
+    Cancel,
+}
+
+/// Byte order used for multi-byte integer decoding in the Cursor Inspector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Endianness {
+    #[default]
+    Little,
+    Big,
+}
+
+impl Endianness {
+    /// Flip between little-endian and big-endian decoding.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Little => Self::Big,
+            Self::Big => Self::Little,
+        }
+    }
+
+    /// Uppercase badge label (`"LE"` / `"BE"`).
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Little => "LE",
+            Self::Big => "BE",
+        }
+    }
+
+    /// Bracketed inspector title badge (`"[LE]"` / `"[BE]"`).
+    pub(super) const fn badge(self) -> &'static str {
+        match self {
+            Self::Little => "[LE]",
+            Self::Big => "[BE]",
+        }
+    }
+
+    /// Lowercase inspector suffix (`"le"` / `"be"`).
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Little => "le",
+            Self::Big => "be",
+        }
+    }
+}
+
+/// Parsed target from an interactive go-to-offset expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GotoTarget {
+    /// Clamped 0-based byte offset.
+    Offset(usize),
+    /// 1-based hunk number (`1..=hunk_count`).
+    Hunk(usize),
+}
+
+/// Parse a flexible go-to-offset expression:
+/// - Hex by default or with `0x`/`0X` prefix (`1A0`, `0x1A0`, `ff`)
+/// - Decimal with `=` or `#` prefix (`=256`, `#256`)
+/// - Percentage of `max_len` with trailing `%` (`0%`..=`100%`, e.g. `50%`, `12.5%`)
+/// - 1-based hunk number with `h`/`H` prefix (`h3`, `H3`)
+///
+/// Offset targets are clamped to `max_len.saturating_sub(1)`.
+pub fn parse_goto_target(
+    input: &str,
+    max_len: usize,
+    hunk_count: usize,
+) -> Result<GotoTarget, &'static str> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("Empty input");
+    }
+
+    let max_idx = max_len.saturating_sub(1);
+
+    if let Some(pct_str) = s.strip_suffix('%') {
+        if pct_str.is_empty() {
+            return Err("Invalid percent");
+        }
+        let mut dots = 0usize;
+        let mut digits = 0usize;
+        for b in pct_str.bytes() {
+            if b.is_ascii_digit() {
+                digits += 1;
+            } else if b == b'.' {
+                dots += 1;
+            } else {
+                return Err("Invalid percent");
+            }
+        }
+        if digits == 0 || dots > 1 {
+            return Err("Invalid percent");
+        }
+        let pct: f64 = pct_str.parse().map_err(|_| "Invalid percent")?;
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return Err("Percent must be 0-100%");
+        }
+        let off = if max_len <= 1 {
+            0
+        } else {
+            ((pct / 100.0) * max_idx as f64).round() as usize
+        };
+        return Ok(GotoTarget::Offset(off.min(max_idx)));
+    }
+
+    if let Some(dec_str) = s.strip_prefix('=').or_else(|| s.strip_prefix('#')) {
+        if dec_str.is_empty() || !dec_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid decimal");
+        }
+        let off: usize = dec_str.parse().map_err(|_| "Offset too large")?;
+        return Ok(GotoTarget::Offset(off.min(max_idx)));
+    }
+
+    if let Some(hunk_str) = s.strip_prefix('h').or_else(|| s.strip_prefix('H')) {
+        if hunk_str.is_empty() || !hunk_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid hunk");
+        }
+        if hunk_count == 0 {
+            return Err("No hunks");
+        }
+        let num: usize = hunk_str.parse().map_err(|_| "Hunk out of range")?;
+        if num == 0 || num > hunk_count {
+            return Err("Hunk out of range");
+        }
+        return Ok(GotoTarget::Hunk(num));
+    }
+
+    let hex_str = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid offset");
+    }
+    let off = usize::from_str_radix(hex_str, 16).map_err(|_| "Offset too large")?;
+    Ok(GotoTarget::Offset(off.min(max_idx)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GotoPreview {
+    pub offset: usize,
+    pub hunk: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct GotoState {
+    pub open: bool,
+    pub input: String,
+    pub input_pos: usize,
+    pub preview: Option<GotoPreview>,
+    pub error: Option<&'static str>,
+    origin_cursor: usize,
+    origin_scroll: usize,
+    origin_diff_only: bool,
 }
 
 /// Search match highlight level for a rendered byte cell.
@@ -56,20 +259,24 @@ pub(super) struct SearchState {
     pub query: String,
     pub input_pos: usize,
     pub scope: SearchScope,
+    pub mode: SearchMode,
+    pub match_len: usize,
+    pub invalid_hex: bool,
     pub matches: Vec<SearchMatch>,
     origin_cursor: usize,
     origin_scroll: usize,
+    origin_diff_only: bool,
 }
 
 impl SearchState {
     pub(super) fn active_match_index(&self, cursor: usize) -> Option<usize> {
-        if !self.active || self.query.is_empty() || self.matches.is_empty() {
+        if !self.active || self.match_len == 0 || self.matches.is_empty() {
             return None;
         }
         if let Ok(idx) = self.matches.binary_search_by_key(&cursor, |m| m.offset) {
             return Some(idx);
         }
-        let qlen = self.query.len();
+        let qlen = self.match_len;
         let idx = self.matches.partition_point(|m| m.offset <= cursor);
         if let Some(prev) = idx.checked_sub(1)
             && self.matches[prev].offset.saturating_add(qlen) > cursor
@@ -85,10 +292,10 @@ impl SearchState {
         is_left: bool,
         active_idx: Option<usize>,
     ) -> MatchHighlight {
-        if !self.active || self.query.is_empty() || self.matches.is_empty() {
+        if !self.active || self.match_len == 0 || self.matches.is_empty() {
             return MatchHighlight::None;
         }
-        let qlen = self.query.len();
+        let qlen = self.match_len;
         let mut idx = self.matches.partition_point(|m| m.offset <= offset);
         while idx > 0 {
             idx -= 1;
@@ -140,7 +347,8 @@ impl SearchState {
 }
 
 /// Diff presentation state for a pair of binary files, owning cursor position,
-/// clamped scroll offset, search state, and viewport dimensions.
+/// clamped scroll offset, search/goto/help overlays, diff-only folding, endianness,
+/// and viewport dimensions.
 #[derive(Debug, Clone)]
 pub struct Viewer {
     diff: DiffReport,
@@ -149,6 +357,12 @@ pub struct Viewer {
     width: usize,
     height: usize,
     search: SearchState,
+    goto: GotoState,
+    endianness: Endianness,
+    help_open: bool,
+    diff_only: bool,
+    diff_display_stride: usize,
+    diff_display_rows: Vec<DisplayRow>,
 }
 
 impl Viewer {
@@ -163,6 +377,12 @@ impl Viewer {
             width,
             height,
             search: SearchState::default(),
+            goto: GotoState::default(),
+            endianness: Endianness::default(),
+            help_open: false,
+            diff_only: false,
+            diff_display_stride: 0,
+            diff_display_rows: Vec::new(),
         };
         viewer.clamp_scroll();
         viewer
@@ -188,19 +408,201 @@ impl Viewer {
         self.search.active
     }
 
+    /// Whether the interactive go-to-offset prompt is currently open.
+    pub fn is_goto_open(&self) -> bool {
+        self.goto.open
+    }
+
+    /// Current byte order used for multi-byte integer decoding in the Cursor Inspector.
+    pub fn endianness(&self) -> Endianness {
+        self.endianness
+    }
+
+    /// Toggle multi-byte integer decoding between little-endian (`LE`) and big-endian (`BE`).
+    pub fn toggle_endianness(&mut self) -> bool {
+        self.endianness = self.endianness.toggle();
+        true
+    }
+
+    /// Whether the interactive help & color legend modal is currently open.
+    pub fn is_help_open(&self) -> bool {
+        self.help_open
+    }
+
+    /// Toggle the interactive help & color legend modal.
+    pub fn toggle_help(&mut self) -> bool {
+        self.help_open = !self.help_open;
+        true
+    }
+
+    /// Close the interactive help & color legend modal if open.
+    pub fn close_help(&mut self) -> bool {
+        if !self.help_open {
+            return false;
+        }
+        self.help_open = false;
+        true
+    }
+
+    /// Whether diff-only folded view is currently active.
+    pub fn is_diff_only(&self) -> bool {
+        self.diff_only
+    }
+
+    /// Toggle diff-only folded view, showing only rows containing differences with
+    /// collapsed fold indicators for unchanged regions.
+    pub fn toggle_diff_only(&mut self) -> bool {
+        self.diff_only = !self.diff_only;
+        if self.diff_only {
+            self.rebuild_diff_display_rows();
+            self.snap_cursor_to_diff_row();
+            self.scroll_row = 0;
+        }
+        self.clamp_scroll();
+        true
+    }
+
+    /// Open the interactive go-to-offset prompt, saving the current cursor and scroll
+    /// position so invalid input or cancelling can restore them.
+    pub fn open_goto(&mut self) -> bool {
+        if self.goto.open {
+            return false;
+        }
+        self.help_open = false;
+        self.search.editing = false;
+        self.goto.open = true;
+        self.goto.input.clear();
+        self.goto.input_pos = 0;
+        self.goto.preview = None;
+        self.goto.error = None;
+        self.goto.origin_cursor = self.cursor;
+        self.goto.origin_scroll = self.scroll_row;
+        self.goto.origin_diff_only = self.diff_only;
+        true
+    }
+
+    /// Apply a pure [`GotoAction`] while the go-to-offset prompt is open.
+    ///
+    /// Returns `true` when prompt state, cursor, or scroll changed.
+    pub fn handle_goto(&mut self, action: GotoAction) -> bool {
+        if !self.goto.open {
+            return false;
+        }
+
+        match action {
+            GotoAction::InsertChar(ch) => {
+                if ch.is_control() {
+                    return false;
+                }
+                self.goto.input.insert(self.goto.input_pos, ch);
+                self.goto.input_pos += ch.len_utf8();
+                self.refresh_goto_preview();
+                true
+            }
+            GotoAction::Backspace => {
+                if self.goto.input_pos == 0 {
+                    return false;
+                }
+                let prev = prev_char_boundary(&self.goto.input, self.goto.input_pos);
+                self.goto.input.remove(prev);
+                self.goto.input_pos = prev;
+                self.refresh_goto_preview();
+                true
+            }
+            GotoAction::Delete => {
+                if self.goto.input_pos >= self.goto.input.len() {
+                    return false;
+                }
+                self.goto.input.remove(self.goto.input_pos);
+                self.refresh_goto_preview();
+                true
+            }
+            GotoAction::ClearInput => {
+                if self.goto.input.is_empty() {
+                    return false;
+                }
+                self.goto.input.clear();
+                self.goto.input_pos = 0;
+                self.refresh_goto_preview();
+                true
+            }
+            GotoAction::MoveInputLeft => {
+                if self.goto.input_pos == 0 {
+                    return false;
+                }
+                self.goto.input_pos = prev_char_boundary(&self.goto.input, self.goto.input_pos);
+                true
+            }
+            GotoAction::MoveInputRight => {
+                if self.goto.input_pos >= self.goto.input.len() {
+                    return false;
+                }
+                self.goto.input_pos = next_char_boundary(&self.goto.input, self.goto.input_pos);
+                true
+            }
+            GotoAction::MoveInputHome => {
+                if self.goto.input_pos == 0 {
+                    return false;
+                }
+                self.goto.input_pos = 0;
+                true
+            }
+            GotoAction::MoveInputEnd => {
+                let len = self.goto.input.len();
+                if self.goto.input_pos == len {
+                    return false;
+                }
+                self.goto.input_pos = len;
+                true
+            }
+            GotoAction::Confirm => {
+                if self.goto.preview.is_none() {
+                    self.restore_goto_origin();
+                }
+                self.goto.open = false;
+                self.goto.input.clear();
+                self.goto.input_pos = 0;
+                self.goto.preview = None;
+                self.goto.error = None;
+                true
+            }
+            GotoAction::Cancel => {
+                self.goto.open = false;
+                self.goto.input.clear();
+                self.goto.input_pos = 0;
+                self.goto.preview = None;
+                self.goto.error = None;
+                self.restore_goto_origin();
+                true
+            }
+        }
+    }
+
     /// Open the interactive string search bar, saving the current cursor and scroll
     /// position so cancelling can restore them.
     pub fn open_search(&mut self) -> bool {
         if self.search.editing {
             return false;
         }
+        self.help_open = false;
+        if self.goto.open {
+            self.goto.open = false;
+            self.goto.input.clear();
+            self.goto.input_pos = 0;
+            self.goto.preview = None;
+            self.goto.error = None;
+            self.restore_goto_origin();
+        }
         self.search.editing = true;
         self.search.active = true;
         self.search.query.clear();
         self.search.input_pos = 0;
+        self.search.match_len = 0;
+        self.search.invalid_hex = false;
         self.search.matches.clear();
         self.search.origin_cursor = self.cursor;
         self.search.origin_scroll = self.scroll_row;
+        self.search.origin_diff_only = self.diff_only;
         true
     }
 
@@ -213,6 +615,8 @@ impl Viewer {
         self.search.active = false;
         self.search.query.clear();
         self.search.input_pos = 0;
+        self.search.match_len = 0;
+        self.search.invalid_hex = false;
         self.search.matches.clear();
         true
     }
@@ -316,12 +720,19 @@ impl Viewer {
                 self.refresh_search_matches(true);
                 true
             }
+            SearchAction::ToggleMode => {
+                self.search.mode = self.search.mode.toggle();
+                self.refresh_search_matches(true);
+                true
+            }
             SearchAction::NextMatch => self.navigate(Navigation::NextMatch),
             SearchAction::PrevMatch => self.navigate(Navigation::PrevMatch),
             SearchAction::Confirm => {
                 self.search.editing = false;
                 if self.search.query.is_empty() {
                     self.search.active = false;
+                    self.search.match_len = 0;
+                    self.search.invalid_hex = false;
                     self.search.matches.clear();
                 }
                 true
@@ -331,13 +742,10 @@ impl Viewer {
                 self.search.active = false;
                 self.search.query.clear();
                 self.search.input_pos = 0;
+                self.search.match_len = 0;
+                self.search.invalid_hex = false;
                 self.search.matches.clear();
-                self.cursor = self
-                    .search
-                    .origin_cursor
-                    .min(self.diff.max_len().saturating_sub(1));
-                self.scroll_row = self.search.origin_scroll;
-                self.clamp_scroll();
+                self.restore_search_origin();
                 true
             }
         }
@@ -353,6 +761,10 @@ impl Viewer {
         }
         self.width = width;
         self.height = height;
+        if self.diff_only {
+            self.rebuild_diff_display_rows();
+            self.snap_cursor_to_diff_row();
+        }
         self.clamp_scroll();
         true
     }
@@ -361,8 +773,14 @@ impl Viewer {
     ///
     /// Returns `true` when cursor or scroll position changed.
     pub fn navigate(&mut self, command: Navigation) -> bool {
-        let prev = (self.cursor, self.scroll_row);
+        let prev = (self.cursor, self.scroll_row, self.diff_only);
         let layout = self.layout();
+
+        if self.diff_only {
+            self.navigate_diff_only(command, &layout);
+            self.clamp_scroll();
+            return (self.cursor, self.scroll_row, self.diff_only) != prev;
+        }
 
         match command {
             Navigation::MoveBytes(delta) => self.move_cursor_by(delta),
@@ -434,25 +852,62 @@ impl Viewer {
         }
 
         self.clamp_scroll();
-        (self.cursor, self.scroll_row) != prev
+        (self.cursor, self.scroll_row, self.diff_only) != prev
     }
 
-    /// Select the byte rendered at 0-based viewport cell `(col, row)`, toggle the
-    /// search scope badge when clicking it in the search bar, or swap the left and
-    /// right files when clicking the `⇄` control between the pane headers.
+    /// Select the byte rendered at 0-based viewport cell `(col, row)`, dismiss the
+    /// help modal if open, jump via the spatial diff minimap in the summary card,
+    /// toggle endianness when clicking the inspector `[LE]`/`[BE]` badge, toggle
+    /// search scope/mode badges in the search bar, or swap sides when clicking `⇄`.
     ///
-    /// Returns `true` when the cursor, file order, or search state changed.
+    /// Returns `true` when viewer state changed.
     pub fn click(&mut self, col: usize, row: usize) -> bool {
+        if self.help_open {
+            self.help_open = false;
+            return true;
+        }
+
         let layout = self.layout();
-        if self.search.active
-            && layout.status.contains(col, row)
-            && let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
+        if !self.goto.open && self.search.active && layout.status.contains(col, row) {
+            if let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
+                && col >= start
+                && col < end
+            {
+                self.search.scope = self.search.scope.next();
+                self.refresh_search_matches(self.search.editing);
+                return true;
+            }
+            if let Some((start, end)) = search_mode_pill_x(layout.status, self.search.scope)
+                && col >= start
+                && col < end
+            {
+                self.search.mode = self.search.mode.toggle();
+                self.refresh_search_matches(self.search.editing);
+                return true;
+            }
+        }
+
+        // Spatial diff minimap click-to-jump inside the Summary card body.
+        let summary_inner = layout.summary.inner();
+        if !summary_inner.is_empty()
+            && row == summary_inner.y
+            && self.diff.max_len() > 0
+            && let Some((start, end)) = layout.summary_minimap_x(&self.diff)
             && col >= start
             && col < end
         {
-            self.search.scope = self.search.scope.next();
-            self.refresh_search_matches(self.search.editing);
-            return true;
+            let bar_w = end - start;
+            let max_len = self.diff.max_len();
+            let off = ((((col - start) as u128 * 2 + 1) * max_len as u128) / (bar_w as u128 * 2))
+                as usize;
+            let target = off.min(max_len - 1);
+            let prev = (self.cursor, self.diff_only);
+            self.jump_cursor_to(target);
+            return (self.cursor, self.diff_only) != prev;
+        }
+
+        if layout.is_endian_badge_hit(col, row) {
+            return self.toggle_endianness();
         }
 
         if layout.is_swap_hit(col, row) {
@@ -488,9 +943,15 @@ impl Viewer {
 
         let vis_row = layout.data_row_at_y(pane, row)?;
         let byte_col = layout.byte_col_at_x(pane.inner(), col)?;
-        let offset = (self.scroll_row + vis_row)
-            .checked_mul(layout.stride)?
-            .checked_add(byte_col)?;
+        let file_row = if self.diff_only {
+            match self.diff_display_rows.get(self.scroll_row + vis_row)? {
+                DisplayRow::Data(file_row) => *file_row,
+                DisplayRow::Fold { .. } => return None,
+            }
+        } else {
+            self.scroll_row + vis_row
+        };
+        let offset = file_row.checked_mul(layout.stride)?.checked_add(byte_col)?;
         (offset < bytes_len).then_some(offset)
     }
 
@@ -513,30 +974,147 @@ impl Viewer {
         &self.search
     }
 
+    pub(super) fn goto(&self) -> &GotoState {
+        &self.goto
+    }
+
+    pub(super) fn diff_display_rows(&self) -> &[DisplayRow] {
+        &self.diff_display_rows
+    }
+
+    fn hunk_start_by_number(&self, number: usize) -> Option<usize> {
+        number
+            .checked_sub(1)
+            .and_then(|idx| self.diff.hunks().get(idx))
+            .map(|h| h.start)
+    }
+
+    fn jump_cursor_to(&mut self, offset: usize) {
+        self.cursor = offset.min(self.diff.max_len().saturating_sub(1));
+        if self.diff_only {
+            let stride = self.layout().stride.max(1);
+            if self
+                .display_index_for_file_row(self.cursor / stride)
+                .is_none()
+            {
+                self.diff_only = false;
+            }
+        }
+        self.clamp_scroll();
+    }
+
+    fn restore_goto_origin(&mut self) {
+        self.diff_only = self.goto.origin_diff_only;
+        if self.diff_only {
+            self.rebuild_diff_display_rows();
+        }
+        self.cursor = self
+            .goto
+            .origin_cursor
+            .min(self.diff.max_len().saturating_sub(1));
+        self.scroll_row = self.goto.origin_scroll;
+        self.clamp_scroll();
+    }
+
+    fn restore_search_origin(&mut self) {
+        self.diff_only = self.search.origin_diff_only;
+        if self.diff_only {
+            self.rebuild_diff_display_rows();
+        }
+        self.cursor = self
+            .search
+            .origin_cursor
+            .min(self.diff.max_len().saturating_sub(1));
+        self.scroll_row = self.search.origin_scroll;
+        self.clamp_scroll();
+    }
+
+    fn refresh_goto_preview(&mut self) {
+        if self.goto.input.trim().is_empty() {
+            self.goto.preview = None;
+            self.goto.error = None;
+            self.restore_goto_origin();
+            return;
+        }
+
+        match parse_goto_target(
+            &self.goto.input,
+            self.diff.max_len(),
+            self.diff.hunk_count(),
+        ) {
+            Ok(GotoTarget::Offset(off)) => {
+                self.goto.preview = Some(GotoPreview {
+                    offset: off,
+                    hunk: None,
+                });
+                self.goto.error = None;
+                self.jump_cursor_to(off);
+            }
+            Ok(GotoTarget::Hunk(num)) => {
+                if let Some(off) = self.hunk_start_by_number(num) {
+                    self.goto.preview = Some(GotoPreview {
+                        offset: off,
+                        hunk: Some(num),
+                    });
+                    self.goto.error = None;
+                    self.jump_cursor_to(off);
+                } else {
+                    self.goto.preview = None;
+                    self.goto.error = Some("Hunk out of range");
+                    self.restore_goto_origin();
+                }
+            }
+            Err(msg) => {
+                self.goto.preview = None;
+                self.goto.error = Some(msg);
+                self.restore_goto_origin();
+            }
+        }
+    }
+
     fn refresh_search_matches(&mut self, anchor_at_origin: bool) {
-        self.search.matches = self.diff.find_string(&self.search.query, self.search.scope);
         if self.search.query.is_empty() {
+            self.search.matches.clear();
+            self.search.match_len = 0;
+            self.search.invalid_hex = false;
             if anchor_at_origin {
-                self.cursor = self
-                    .search
-                    .origin_cursor
-                    .min(self.diff.max_len().saturating_sub(1));
-                self.scroll_row = self.search.origin_scroll;
+                self.restore_search_origin();
+                return;
             }
         } else {
+            match self.search.mode {
+                SearchMode::String => {
+                    self.search.invalid_hex = false;
+                    self.search.match_len = self.search.query.len();
+                    self.search.matches =
+                        self.diff.find_string(&self.search.query, self.search.scope);
+                }
+                SearchMode::Hex => match parse_hex_pattern(&self.search.query) {
+                    Ok(pattern) => {
+                        self.search.invalid_hex = false;
+                        self.search.match_len = pattern.len();
+                        self.search.matches =
+                            self.diff.find_hex_pattern(&pattern, self.search.scope);
+                    }
+                    Err(_) => {
+                        self.search.invalid_hex = true;
+                        self.search.match_len = 0;
+                        self.search.matches.clear();
+                    }
+                },
+            }
+
             let anchor = if anchor_at_origin {
                 self.search.origin_cursor
             } else {
                 self.cursor
             };
             if let Some(off) = self.search.first_match_from(anchor) {
-                self.cursor = off;
+                self.jump_cursor_to(off);
+                return;
             } else if anchor_at_origin {
-                self.cursor = self
-                    .search
-                    .origin_cursor
-                    .min(self.diff.max_len().saturating_sub(1));
-                self.scroll_row = self.search.origin_scroll;
+                self.restore_search_origin();
+                return;
             }
         }
         self.clamp_scroll();
@@ -546,12 +1124,232 @@ impl Viewer {
         Layout::compute(self.diff.max_len(), self.width, self.height)
     }
 
+    fn rebuild_diff_display_rows(&mut self) {
+        let layout = self.layout();
+        let stride = layout.stride.max(1);
+        if self.diff_display_stride == stride && !self.diff_display_rows.is_empty() {
+            return;
+        }
+        self.diff_display_stride = stride;
+        self.diff_display_rows.clear();
+
+        let diff_rows = self.diff.diff_rows(stride);
+        if diff_rows.is_empty() {
+            return;
+        }
+        if diff_rows[0] > 0 {
+            self.diff_display_rows.push(DisplayRow::Fold {
+                skipped_rows: diff_rows[0],
+            });
+        }
+        for (i, &file_row) in diff_rows.iter().enumerate() {
+            if i > 0 && file_row > diff_rows[i - 1] + 1 {
+                self.diff_display_rows.push(DisplayRow::Fold {
+                    skipped_rows: file_row - diff_rows[i - 1] - 1,
+                });
+            }
+            self.diff_display_rows.push(DisplayRow::Data(file_row));
+        }
+        if let Some(&last) = diff_rows.last()
+            && last + 1 < layout.total_rows
+        {
+            self.diff_display_rows.push(DisplayRow::Fold {
+                skipped_rows: layout.total_rows - (last + 1),
+            });
+        }
+    }
+
+    fn display_index_for_file_row(&self, file_row: usize) -> Option<usize> {
+        self.diff_display_rows
+            .iter()
+            .position(|&r| r == DisplayRow::Data(file_row))
+    }
+
+    fn nearest_diff_file_row(&self, target_row: usize) -> Option<usize> {
+        self.diff_display_rows
+            .iter()
+            .filter_map(|&r| match r {
+                DisplayRow::Data(fr) => Some(fr),
+                DisplayRow::Fold { .. } => None,
+            })
+            .min_by_key(|&fr| fr.abs_diff(target_row))
+    }
+
+    fn snap_cursor_to_diff_row(&mut self) {
+        let stride = self.layout().stride.max(1);
+        let cur_file_row = self.cursor / stride;
+        if self.display_index_for_file_row(cur_file_row).is_none()
+            && let Some(target_row) = self.nearest_diff_file_row(cur_file_row)
+        {
+            let byte_col = self.cursor % stride;
+            let max_idx = self.diff.max_len().saturating_sub(1);
+            self.cursor = (target_row * stride + byte_col).min(max_idx);
+        }
+    }
+
+    fn navigate_diff_only(&mut self, command: Navigation, layout: &Layout) {
+        match command {
+            Navigation::NextMatch => {
+                if let Some(off) = self.search.next_match_offset(self.cursor) {
+                    self.jump_cursor_to(off);
+                }
+                return;
+            }
+            Navigation::PrevMatch => {
+                if let Some(off) = self.search.prev_match_offset(self.cursor) {
+                    self.jump_cursor_to(off);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let stride = layout.stride.max(1);
+        let max_idx = self.diff.max_len().saturating_sub(1);
+        let data_rows: Vec<usize> = self
+            .diff_display_rows
+            .iter()
+            .filter_map(|&r| match r {
+                DisplayRow::Data(fr) => Some(fr),
+                DisplayRow::Fold { .. } => None,
+            })
+            .collect();
+
+        if data_rows.is_empty() {
+            return;
+        }
+
+        let cur_row = self.cursor / stride;
+        let cur_col = self.cursor % stride;
+        let cur_pos = data_rows
+            .binary_search(&cur_row)
+            .unwrap_or_else(|i| i.min(data_rows.len() - 1));
+
+        match command {
+            Navigation::MoveBytes(delta) => {
+                if delta < 0 {
+                    let steps = delta.unsigned_abs();
+                    if cur_col >= steps {
+                        self.cursor =
+                            (data_rows[cur_pos] * stride + (cur_col - steps)).min(max_idx);
+                    } else if cur_pos > 0 {
+                        let prev_row = data_rows[cur_pos - 1];
+                        self.cursor = (prev_row * stride + stride - 1).min(max_idx);
+                    } else {
+                        self.cursor = (data_rows[0] * stride).min(max_idx);
+                    }
+                } else if delta > 0 {
+                    let steps = delta as usize;
+                    let row_end = ((data_rows[cur_pos] + 1) * stride - 1).min(max_idx);
+                    let candidate = data_rows[cur_pos] * stride + cur_col + steps;
+                    if candidate <= row_end {
+                        self.cursor = candidate;
+                    } else if cur_pos + 1 < data_rows.len() {
+                        self.cursor = (data_rows[cur_pos + 1] * stride).min(max_idx);
+                    } else {
+                        self.cursor = row_end;
+                    }
+                }
+            }
+            Navigation::MoveRows(rows) => {
+                let target_pos = if rows < 0 {
+                    cur_pos.saturating_sub(rows.unsigned_abs())
+                } else {
+                    cur_pos
+                        .saturating_add(rows as usize)
+                        .min(data_rows.len() - 1)
+                };
+                self.cursor = (data_rows[target_pos] * stride + cur_col).min(max_idx);
+            }
+            Navigation::ScrollRows(rows) => {
+                if layout.body_rows == 0 {
+                    return;
+                }
+                let max_scroll = self
+                    .diff_display_rows
+                    .len()
+                    .saturating_sub(layout.body_rows);
+                self.scroll_row = if rows < 0 {
+                    self.scroll_row.saturating_sub(rows.unsigned_abs())
+                } else {
+                    self.scroll_row
+                        .saturating_add(rows as usize)
+                        .min(max_scroll)
+                };
+                let cur_disp = self.display_index_for_file_row(cur_row).unwrap_or(0);
+                let max_vis = (self.scroll_row + layout.body_rows)
+                    .min(self.diff_display_rows.len())
+                    .saturating_sub(1);
+                if cur_disp < self.scroll_row || cur_disp > max_vis {
+                    let vis_slice = &self.diff_display_rows[self.scroll_row..=max_vis];
+                    let target_row = if cur_disp < self.scroll_row {
+                        vis_slice.iter().find_map(|&r| match r {
+                            DisplayRow::Data(fr) => Some(fr),
+                            DisplayRow::Fold { .. } => None,
+                        })
+                    } else {
+                        vis_slice.iter().rev().find_map(|&r| match r {
+                            DisplayRow::Data(fr) => Some(fr),
+                            DisplayRow::Fold { .. } => None,
+                        })
+                    };
+                    if let Some(fr) = target_row {
+                        self.cursor = (fr * stride + cur_col).min(max_idx);
+                    }
+                }
+            }
+            Navigation::PageUp => {
+                let step = layout.body_rows.max(1);
+                let target_pos = cur_pos.saturating_sub(step);
+                self.cursor = (data_rows[target_pos] * stride + cur_col).min(max_idx);
+            }
+            Navigation::PageDown => {
+                let step = layout.body_rows.max(1);
+                let target_pos = cur_pos.saturating_add(step).min(data_rows.len() - 1);
+                self.cursor = (data_rows[target_pos] * stride + cur_col).min(max_idx);
+            }
+            Navigation::JumpStart => {
+                self.cursor = (data_rows[0] * stride).min(max_idx);
+            }
+            Navigation::JumpEnd => {
+                let last_row = *data_rows.last().unwrap();
+                self.cursor = ((last_row + 1) * stride - 1).min(max_idx);
+            }
+            Navigation::NextHunk => {
+                if let Some(off) = self.diff.next_hunk_start(self.cursor) {
+                    self.cursor = off;
+                }
+            }
+            Navigation::PrevHunk => {
+                if let Some(off) = self.diff.prev_hunk_start(self.cursor) {
+                    self.cursor = off;
+                }
+            }
+            Navigation::NextMatch | Navigation::PrevMatch => {}
+        }
+    }
+
     fn clamp_scroll(&mut self) {
         let layout = self.layout();
         if layout.body_rows == 0 || self.diff.max_len() == 0 {
             self.scroll_row = 0;
             return;
         }
+        if self.diff_only {
+            let total_disp = self.diff_display_rows.len();
+            let max_scroll = total_disp.saturating_sub(layout.body_rows);
+            self.scroll_row = self.scroll_row.min(max_scroll);
+            let cursor_file_row = self.cursor / layout.stride.max(1);
+            if let Some(cursor_disp) = self.display_index_for_file_row(cursor_file_row) {
+                if cursor_disp < self.scroll_row {
+                    self.scroll_row = cursor_disp;
+                } else if cursor_disp >= self.scroll_row + layout.body_rows {
+                    self.scroll_row = (cursor_disp + 1 - layout.body_rows).min(max_scroll);
+                }
+            }
+            return;
+        }
+
         let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
         self.scroll_row = self.scroll_row.min(max_scroll);
 
@@ -602,7 +1400,7 @@ mod tests {
     use crate::viewer::canvas::test_ansi::{parse_ansi_cells, strip_ansi};
     use crate::viewer::canvas::{
         BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT, BG_MATCH, BG_MATCH_ACTIVE,
-        BG_SURFACE,
+        BG_SURFACE, FG_GREEN, FG_LEFT,
     };
 
     fn sample_report() -> DiffReport {
@@ -1467,5 +2265,622 @@ mod tests {
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · orig.bin"));
         assert!(viewer.click(tx, ty));
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · mod.bin"));
+    }
+
+    #[test]
+    fn goto_parse_supports_hex_decimal_percent_hunk_and_clamping() {
+        // Hex: bare and 0x/0X prefixed
+        assert_eq!(
+            parse_goto_target("1A0", 1024, 3),
+            Ok(GotoTarget::Offset(0x1A0))
+        );
+        assert_eq!(
+            parse_goto_target("0x1A0", 1024, 3),
+            Ok(GotoTarget::Offset(0x1A0))
+        );
+        assert_eq!(
+            parse_goto_target("0Xff", 1024, 3),
+            Ok(GotoTarget::Offset(0xFF))
+        );
+        assert_eq!(
+            parse_goto_target("  0040  ", 1024, 3),
+            Ok(GotoTarget::Offset(0x40))
+        );
+        assert_eq!(parse_goto_target("0", 1024, 3), Ok(GotoTarget::Offset(0)));
+
+        // Decimal: = and # prefixes
+        assert_eq!(
+            parse_goto_target("=256", 1024, 3),
+            Ok(GotoTarget::Offset(256))
+        );
+        assert_eq!(
+            parse_goto_target("#256", 1024, 3),
+            Ok(GotoTarget::Offset(256))
+        );
+        assert_eq!(parse_goto_target("=0", 1024, 3), Ok(GotoTarget::Offset(0)));
+
+        // Percentage: 0%..=100% including fractional
+        assert_eq!(parse_goto_target("0%", 256, 3), Ok(GotoTarget::Offset(0)));
+        assert_eq!(
+            parse_goto_target("100%", 256, 3),
+            Ok(GotoTarget::Offset(255))
+        );
+        assert_eq!(parse_goto_target("50%", 101, 3), Ok(GotoTarget::Offset(50)));
+        assert_eq!(
+            parse_goto_target("25.5%", 201, 3),
+            Ok(GotoTarget::Offset(51))
+        );
+
+        // Hunk number: 1-based h/H prefix
+        assert_eq!(parse_goto_target("h1", 1024, 3), Ok(GotoTarget::Hunk(1)));
+        assert_eq!(parse_goto_target("H3", 1024, 3), Ok(GotoTarget::Hunk(3)));
+
+        // Clamping on small and empty files
+        assert_eq!(
+            parse_goto_target("0xFFFF", 16, 1),
+            Ok(GotoTarget::Offset(15))
+        );
+        assert_eq!(parse_goto_target("=9999", 1, 0), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse_goto_target("0x10", 0, 0), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse_goto_target("50%", 0, 0), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse_goto_target("100%", 1, 0), Ok(GotoTarget::Offset(0)));
+
+        // Invalid inputs
+        for bad in [
+            "",
+            "   ",
+            "0x",
+            "=",
+            "#",
+            "%",
+            ".%",
+            "1.2.3%",
+            "-5%",
+            "101%",
+            "h",
+            "h0",
+            "h4",
+            "habc",
+            "xyz",
+            "+10",
+            "-1",
+            "=12a",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        ] {
+            assert!(
+                parse_goto_target(bad, 1024, 3).is_err(),
+                "expected invalid goto target for {bad:?}"
+            );
+        }
+        assert_eq!(parse_goto_target("h1", 1024, 0), Err("No hunks"));
+    }
+
+    #[test]
+    fn goto_prompt_live_previews_restores_on_invalid_and_cancel_and_confirms() {
+        let left = vec![0x41u8; 4096];
+        let mut right = left.clone();
+        right[4] = 0xAA;
+        right[512] = 0xBB;
+        right[2048] = 0xCC;
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+
+        let mut viewer = Viewer::new(report, 120, 24);
+        assert!(viewer.navigate(Navigation::NextHunk)); // cursor -> 512 (hunk #2)
+        let origin_cursor = viewer.cursor();
+        let origin_scroll = viewer.scroll_row();
+        assert_eq!(origin_cursor, 512);
+        assert!(origin_scroll > 0);
+
+        // Ignored while closed
+        assert!(!viewer.is_goto_open());
+        assert!(!viewer.handle_goto(GotoAction::InsertChar('a')));
+
+        // Open goto prompt
+        assert!(viewer.open_goto());
+        assert!(viewer.is_goto_open());
+        assert!(!viewer.open_goto()); // already open
+
+        let empty_status = viewer
+            .render_frame()
+            .split('\n')
+            .next_back()
+            .unwrap()
+            .to_string();
+        assert!(strip_ansi(&empty_status).contains(" GOTO "));
+
+        // Live preview hex jump -> 0x800 (2048) with green resolved offset in status bar
+        for ch in "0x800".chars() {
+            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 2048);
+        let status_line = viewer
+            .render_frame()
+            .split('\n')
+            .next_back()
+            .unwrap()
+            .to_string();
+        let plain_status = strip_ansi(&status_line);
+        assert!(plain_status.contains("@0x0800 (2048)"));
+        let status_cells = parse_ansi_cells(&status_line);
+        let at_byte = plain_status.find("@0x0800").expect("resolved offset");
+        let at_col = plain_status[..at_byte].chars().count();
+        assert_eq!(status_cells[at_col].fg, Some(FG_GREEN));
+
+        // Invalid suffix shows error badge and restores origin cursor and scroll
+        assert!(viewer.handle_goto(GotoAction::InsertChar('z')));
+        assert_eq!(viewer.cursor(), origin_cursor);
+        assert_eq!(viewer.scroll_row(), origin_scroll);
+        let err_line = viewer
+            .render_frame()
+            .split('\n')
+            .next_back()
+            .unwrap()
+            .to_string();
+        let plain_err = strip_ansi(&err_line);
+        assert!(plain_err.contains("Invalid offset"));
+        let err_cells = parse_ansi_cells(&err_line);
+        let err_col = plain_err[..plain_err.find("Invalid offset").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(err_cells[err_col].fg, Some(FG_LEFT));
+
+        // Backspace fixes input -> live preview returns to 2048
+        assert!(viewer.handle_goto(GotoAction::Backspace));
+        assert_eq!(viewer.cursor(), 2048);
+
+        // Hunk target jump ("h3" -> hunk #3 at 2048, "h1" -> hunk #1 at 4)
+        assert!(viewer.handle_goto(GotoAction::ClearInput));
+        assert_eq!(viewer.cursor(), origin_cursor);
+        for ch in "h1".chars() {
+            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 4);
+        assert!(strip_ansi(&viewer.render_frame()).contains("H#1 @0x0004 (4)"));
+
+        // Input editing operations and control-char filtering
+        assert!(!viewer.handle_goto(GotoAction::InsertChar('\n')));
+        assert!(viewer.handle_goto(GotoAction::MoveInputHome));
+        assert!(!viewer.handle_goto(GotoAction::MoveInputLeft));
+        assert!(viewer.handle_goto(GotoAction::Delete)); // "1" -> hex 0x1
+        assert_eq!(viewer.cursor(), 1);
+        assert!(viewer.handle_goto(GotoAction::MoveInputEnd));
+        assert!(!viewer.handle_goto(GotoAction::MoveInputRight));
+        assert!(viewer.handle_goto(GotoAction::MoveInputLeft));
+        assert!(viewer.handle_goto(GotoAction::MoveInputRight));
+
+        // Cancel restores origin cursor and scroll
+        assert!(viewer.handle_goto(GotoAction::Cancel));
+        assert!(!viewer.is_goto_open());
+        assert_eq!(viewer.cursor(), origin_cursor);
+        assert_eq!(viewer.scroll_row(), origin_scroll);
+
+        // Decimal target confirmed with Enter keeps the jumped offset
+        assert!(viewer.open_goto());
+        for ch in "=100".chars() {
+            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 100);
+        assert!(viewer.handle_goto(GotoAction::Confirm));
+        assert!(!viewer.is_goto_open());
+        assert_eq!(viewer.cursor(), 100);
+
+        // Percentage target confirmed with Enter
+        assert!(viewer.open_goto());
+        for ch in "100%".chars() {
+            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 4095);
+        assert!(viewer.handle_goto(GotoAction::Confirm));
+        assert_eq!(viewer.cursor(), 4095);
+
+        // Confirm on invalid input closes and restores origin
+        assert!(viewer.open_goto());
+        for ch in "nope".chars() {
+            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert!(viewer.handle_goto(GotoAction::Confirm));
+        assert!(!viewer.is_goto_open());
+        assert_eq!(viewer.cursor(), 4095);
+
+        // Empty file clamps safely and exact frame dimensions hold across all sizes
+        let empty = DiffReport::compute(
+            FileData::from_bytes("a.bin", Vec::new()),
+            FileData::from_bytes("b.bin", Vec::new()),
+        );
+        let mut empty_viewer = Viewer::new(empty, 80, 24);
+        assert!(empty_viewer.open_goto());
+        for ch in "0xFF".chars() {
+            assert!(empty_viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert_eq!(empty_viewer.cursor(), 0);
+        assert!(strip_ansi(&empty_viewer.render_frame()).contains("@0x0000 (0)"));
+
+        for ch in "0123456789abcdef0123456789".chars() {
+            empty_viewer.handle_goto(GotoAction::InsertChar(ch));
+        }
+        for &(w, h) in &[(1, 1), (4, 2), (12, 4), (40, 6), (80, 24), (170, 36)] {
+            empty_viewer.resize(w, h);
+            let frame = empty_viewer.render_frame();
+            let lines: Vec<&str> = frame.split('\n').collect();
+            assert_eq!(lines.len(), h, "goto height mismatch at {w}x{h}");
+            for (idx, line) in lines.iter().enumerate() {
+                assert_eq!(
+                    strip_ansi(line).chars().count(),
+                    w,
+                    "goto width mismatch on line {idx} at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn endianness_toggle_updates_inspector_decoding_badge_click_and_wide_bit_diff() {
+        let left = vec![0x01, 0x02, 0x03, 0x04, 0xAA, 0xBB, 0xCC, 0xDD];
+        let right = vec![0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+
+        let mut viewer = Viewer::new(report, 160, 24);
+        assert_eq!(viewer.cursor(), 0);
+        assert_eq!(viewer.endianness(), Endianness::Little);
+        assert_eq!(Endianness::Little.label(), "LE");
+        assert_eq!(Endianness::Big.label(), "BE");
+
+        // Little-endian decoded values at offset 0:
+        // u16le: 0x0201 (513) -> 0x2211 (8721)
+        // u32le: 0x04030201 (67305985) -> 0x44332211 (1144201745)
+        let le_plain = strip_ansi(&viewer.render_frame());
+        assert!(le_plain.contains("[LE]"));
+        assert!(le_plain.contains("u16le:513→8721"));
+        assert!(le_plain.contains("u32le:67305985→1144201745"));
+        // Wide terminal (>=156) displays visual 8-bit diff indicator for L != R (0x01 ^ 0x11 = 0x10 -> 1 bit)
+        assert!(le_plain.contains("Δ ···●····"));
+
+        // Toggle via API -> Big-endian:
+        // u16be: 0x0102 (258) -> 0x1122 (4386)
+        // u32be: 0x01020304 (16909060) -> 0x11223344 (287454020)
+        assert!(viewer.toggle_endianness());
+        assert_eq!(viewer.endianness(), Endianness::Big);
+        let be_plain = strip_ansi(&viewer.render_frame());
+        assert!(be_plain.contains("[BE]"));
+        assert!(be_plain.contains("u16be:258→4386"));
+        assert!(be_plain.contains("u32be:16909060→287454020"));
+        assert!(!be_plain.contains("u16le:"));
+        assert!(!be_plain.contains("u32le:"));
+
+        // Verify [BE] badge rendered at exact hit-test coordinates and clicking toggles it
+        let layout = viewer.layout();
+        let (badge_start, badge_end) = layout
+            .inspector_endian_badge_x()
+            .expect("endian badge visible");
+        let insp_top = be_plain.lines().nth(layout.inspector.y).unwrap();
+        let rendered_badge: String = insp_top
+            .chars()
+            .skip(badge_start)
+            .take(badge_end - badge_start)
+            .collect();
+        assert_eq!(rendered_badge, "[BE]");
+
+        // Clicking outside badge on inspector border does not toggle
+        assert!(!viewer.click(badge_start - 1, layout.inspector.y));
+        assert!(!viewer.click(badge_end, layout.inspector.y));
+        assert_eq!(viewer.endianness(), Endianness::Big);
+
+        // Clicking inside badge toggles back to LE
+        assert!(viewer.click(badge_start + 1, layout.inspector.y));
+        assert_eq!(viewer.endianness(), Endianness::Little);
+        assert!(strip_ansi(&viewer.render_frame()).contains("[LE]"));
+
+        // Wide terminal on equal byte (offset 4) shows signed i16 preview and remains centered
+        assert!(viewer.navigate(Navigation::MoveBytes(4)));
+        let eq_plain = strip_ansi(&viewer.render_frame());
+        assert!(eq_plain.contains("i16le:"));
+        let lines: Vec<&str> = eq_plain.lines().collect();
+        let body = lines[lines.len() - 3];
+        let inner = body
+            .strip_prefix('│')
+            .and_then(|s| s.strip_suffix('│'))
+            .unwrap();
+        let lp = inner.chars().take_while(|&c| c == ' ').count();
+        let rp = inner.chars().rev().take_while(|&c| c == ' ').count();
+        assert!(lp > 0 && rp > 0 && lp.abs_diff(rp) <= 1);
+    }
+
+    #[test]
+    fn help_modal_renders_keybindings_legend_dismisses_on_click_and_keeps_exact_dimensions() {
+        let mut viewer = Viewer::new(sample_report(), 120, 32);
+        assert!(!viewer.is_help_open());
+        assert!(!viewer.close_help());
+
+        assert!(viewer.toggle_help());
+        assert!(viewer.is_help_open());
+
+        for &(w, h) in &[(80, 24), (120, 32), (170, 36)] {
+            viewer.resize(w, h);
+            let plain = strip_ansi(&viewer.render_frame());
+            assert!(plain.contains("BINDELTA · KEYBINDINGS & LEGEND"));
+            assert!(plain.contains(":  Ctrl+G"));
+            assert!(plain.contains("/  Ctrl+F"));
+            assert!(plain.contains("Swap left/right panes"));
+            assert!(plain.contains("Toggle endianness"));
+            assert!(plain.contains("Toggle diff-only"));
+            assert!(plain.contains("MOD"));
+            assert!(plain.contains("STR"));
+            assert!(plain.contains("ADD"));
+            assert!(plain.contains("DEL"));
+            assert!(plain.contains("ACTIVE MATCH"));
+            assert!(plain.contains("MATCH"));
+            assert!(plain.contains("CURSOR"));
+            assert!(plain.contains("Press ? or Esc or click to close"));
+        }
+
+        // Clicking anywhere while help is open dismisses it without moving cursor or swapping
+        let cursor_before = viewer.cursor();
+        let layout = viewer.layout();
+        let (swap_x, swap_y) = layout.swap_indicator_pos().unwrap();
+        assert!(viewer.click(swap_x, swap_y));
+        assert!(!viewer.is_help_open());
+        assert_eq!(viewer.cursor(), cursor_before);
+        assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · a.bin"));
+
+        // Reopen and close via close_help()
+        assert!(viewer.toggle_help());
+        assert!(viewer.is_help_open());
+        assert!(viewer.close_help());
+        assert!(!viewer.is_help_open());
+        assert!(!viewer.close_help());
+
+        // Exact frame dimensions across tiny-to-wide viewports while help is open
+        assert!(viewer.toggle_help());
+        for &(w, h) in &[
+            (1, 1),
+            (3, 3),
+            (4, 2),
+            (10, 5),
+            (40, 6),
+            (60, 14),
+            (80, 24),
+            (120, 32),
+            (170, 36),
+        ] {
+            viewer.resize(w, h);
+            let frame = viewer.render_frame();
+            let lines: Vec<&str> = frame.split('\n').collect();
+            assert_eq!(lines.len(), h, "help modal height mismatch at {w}x{h}");
+            for (idx, line) in lines.iter().enumerate() {
+                assert_eq!(
+                    strip_ansi(line).chars().count(),
+                    w,
+                    "help modal width mismatch on line {idx} at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_diff_minimap_renders_hotspots_and_supports_click_to_jump() {
+        let mut left = vec![0x00u8; 1024];
+        let mut right = left.clone();
+        // MOD hunk near start, STR hunk near middle, ADD hunk at end.
+        right[16] = 0xFF;
+        left[500..508].copy_from_slice(b"version1");
+        right[500..508].copy_from_slice(b"version2");
+        right.extend_from_slice(&[0xAA; 64]);
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("l.bin", left),
+            FileData::from_bytes("r.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+        let layout = viewer.layout();
+        let (bar_start, bar_end) = layout
+            .summary_minimap_x(viewer.diff())
+            .expect("minimap visible at 120 cols");
+        assert!(bar_end > bar_start + 20);
+
+        let summary_y = layout.summary.inner().y;
+        let frame = viewer.render_frame();
+        let summary_cells = parse_ansi_cells(frame.split('\n').nth(summary_y).unwrap());
+        // Minimap contains color-coded hotspots (e.g. FG_GREEN for ADD at the right end).
+        assert_eq!(summary_cells[bar_end - 1].ch, '█');
+        assert_eq!(summary_cells[bar_end - 1].fg, Some(FG_GREEN));
+
+        // Clicking near the middle of the minimap jumps cursor near half the file.
+        let mid_col = (bar_start + bar_end) / 2;
+        assert!(viewer.click(mid_col, summary_y));
+        assert!(viewer.cursor() > 400 && viewer.cursor() < 700);
+
+        // Clicking the rightmost cell jumps near EOF.
+        assert!(viewer.click(bar_end - 1, summary_y));
+        assert!(viewer.cursor() > 950);
+    }
+
+    #[test]
+    fn hex_wildcard_search_toggles_mode_highlights_exact_byte_span_and_handles_invalid_hex() {
+        let mut left = vec![0x00u8; 64];
+        let mut right = vec![0x00u8; 64];
+        left[4..8].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        right[20..24].copy_from_slice(&[0xDE, 0x42, 0xBE, 0xEF]);
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("l.bin", left),
+            FileData::from_bytes("r.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 160, 24);
+        assert!(viewer.open_search());
+        assert!(viewer.handle_search(SearchAction::ToggleMode)); // STR -> HEX
+        assert!(strip_ansi(&viewer.render_frame()).contains("[HEX]"));
+
+        // Invalid partial hex shows "Invalid hex" without crashing.
+        for ch in "DE A".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert!(strip_ansi(&viewer.render_frame()).contains("Invalid hex"));
+
+        // Wildcard hex pattern "DE ?? BE EF" matches 4 bytes at offset 4 (L) and offset 20 (R).
+        assert!(viewer.handle_search(SearchAction::ClearInput));
+        for ch in "DE ?? BE EF".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 4);
+        let frame = viewer.render_frame();
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("[HEX]"));
+        assert!(plain.contains("1/2 (L)"));
+
+        // Match highlight spans exactly 4 bytes (4..8), NOT 11 bytes (query.len()).
+        let layout = viewer.layout();
+        let row_y = layout.left_pane.inner().y + 1;
+        let cells = parse_ansi_cells(frame.split('\n').nth(row_y).unwrap());
+        let left_inner = layout.left_pane.inner();
+        assert_eq!(
+            cells[layout.hex_byte_x(left_inner, 5)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_eq!(
+            cells[layout.hex_byte_x(left_inner, 7)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+        assert_ne!(
+            cells[layout.hex_byte_x(left_inner, 8)].bg,
+            Some(BG_MATCH_ACTIVE)
+        );
+
+        // Next match jumps to right-only match at 20.
+        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.cursor(), 20);
+        assert!(strip_ansi(&viewer.render_frame()).contains("2/2 (R)"));
+
+        // Clicking [HEX] pill toggles back to [STR].
+        let (mode_start, _) =
+            layout::search_mode_pill_x(layout.status, viewer.search().scope).unwrap();
+        assert!(viewer.click(mode_start + 1, layout.status.y));
+        assert!(strip_ansi(&viewer.render_frame()).contains("[STR]"));
+    }
+
+    #[test]
+    fn diff_only_mode_folds_equal_rows_navigates_and_exits_on_equal_jump() {
+        let mut left = vec![0x11u8; 512];
+        left[4..6].copy_from_slice(&[0x99, 0x88]);
+        let mut right = left.clone();
+        // Diffs on row 2 (offset 32) and row 20 (offset 320) at 16B/row.
+        right[33] = 0xAA;
+        right[322] = 0xBB;
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("l.bin", left),
+            FileData::from_bytes("r.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 160, 24);
+        assert_eq!(viewer.cursor(), 33);
+        assert!(!viewer.is_diff_only());
+
+        assert!(viewer.toggle_diff_only());
+        assert!(viewer.is_diff_only());
+        let plain = strip_ansi(&viewer.render_frame());
+        assert!(plain.contains("[DIFF ONLY]"));
+        assert!(plain.contains("unchanged row"));
+        assert!(plain.contains("0020"));
+        assert!(plain.contains("0140"));
+
+        // Moving down one row skips the fold divider straight to row 20 (offset 321), preserving col 1.
+        assert!(viewer.navigate(Navigation::MoveRows(1)));
+        assert_eq!(viewer.cursor(), 321);
+
+        // Moving back up returns to row 2 (offset 33).
+        assert!(viewer.navigate(Navigation::MoveRows(-1)));
+        assert_eq!(viewer.cursor(), 33);
+
+        // Clicking a fold divider row is ignored; clicking a byte on diff row 20 selects it.
+        let layout = viewer.layout();
+        let left_inner = layout.left_pane.inner();
+        let fold0_y = left_inner.y + 1; // leading fold (rows 0..2)
+        let row20_y = left_inner.y + 4; // fold0, row2, fold(3..20), row20
+        assert!(!viewer.click(layout.hex_byte_x(left_inner, 0), fold0_y));
+        assert!(viewer.click(layout.hex_byte_x(left_inner, 2), row20_y));
+        assert_eq!(viewer.cursor(), 322);
+
+        // Jumping to an equal offset via go-to-offset automatically exits diff-only so it's visible.
+        assert!(viewer.open_goto());
+        for ch in "=0".chars() {
+            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
+        }
+        assert!(viewer.handle_goto(GotoAction::Confirm));
+        assert_eq!(viewer.cursor(), 0);
+        assert!(!viewer.is_diff_only());
+
+        // Identical files in diff-only mode render the friendly placeholder without panicking.
+        let same = DiffReport::compute(
+            FileData::from_bytes("a.bin", vec![1; 64]),
+            FileData::from_bytes("b.bin", vec![1; 64]),
+        );
+        let mut same_viewer = Viewer::new(same, 120, 24);
+        assert!(same_viewer.toggle_diff_only());
+        assert!(strip_ansi(&same_viewer.render_frame()).contains("<no differences (d for full)>"));
+
+        // Regression 1: canceling Goto or Search after live-previewing an equal offset restores diff_only.
+        assert!(viewer.toggle_diff_only());
+        assert!(viewer.is_diff_only());
+        let orig_cursor = viewer.cursor();
+        assert!(viewer.open_goto());
+        assert!(viewer.handle_goto(GotoAction::InsertChar('0'))); // equal offset -> live preview exits diff_only
+        assert!(!viewer.is_diff_only());
+        assert!(viewer.handle_goto(GotoAction::Cancel));
+        assert!(viewer.is_diff_only());
+        assert_eq!(viewer.cursor(), orig_cursor);
+
+        assert!(viewer.open_search());
+        assert!(viewer.handle_search(SearchAction::ToggleMode)); // HEX
+        for ch in "99 88".chars() {
+            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert_eq!(viewer.cursor(), 4);
+        assert!(!viewer.is_diff_only()); // matched equal bytes at offset 4
+        assert!(viewer.handle_search(SearchAction::Cancel));
+        assert!(viewer.is_diff_only());
+        assert_eq!(viewer.cursor(), orig_cursor);
+
+        // Regression 2: resizing stride 16 -> 8 in diff_only snaps cursor out of folded row.
+        let l2 = vec![0x00u8; 64];
+        let mut r2 = l2.clone();
+        r2[12] = 0xFF; // in row 0 at stride 16, row 1 at stride 8 (row 0 becomes folded!)
+        let mut v2 = Viewer::new(
+            DiffReport::compute(
+                FileData::from_bytes("a.bin", l2),
+                FileData::from_bytes("b.bin", r2),
+            ),
+            160,
+            24,
+        );
+        assert!(v2.toggle_diff_only());
+        assert!(v2.navigate(Navigation::JumpStart));
+        assert_eq!(v2.cursor(), 0);
+        assert!(v2.resize(80, 24)); // stride 16 -> 8; row 0 (0..8) is now folded
+        assert_eq!(v2.cursor() / 8, 1); // snapped onto visible diff row 1
+
+        // Regression 3: NextMatch / PrevMatch work from diff_only even on identical files.
+        let mut same_search = Viewer::new(
+            DiffReport::compute(
+                FileData::from_bytes("a.bin", b"hello world hello".to_vec()),
+                FileData::from_bytes("b.bin", b"hello world hello".to_vec()),
+            ),
+            120,
+            24,
+        );
+        assert!(same_search.open_search());
+        for ch in "hello".chars() {
+            assert!(same_search.handle_search(SearchAction::InsertChar(ch)));
+        }
+        assert!(same_search.handle_search(SearchAction::Confirm));
+        assert!(same_search.toggle_diff_only());
+        assert!(same_search.is_diff_only());
+        assert!(same_search.navigate(Navigation::NextMatch));
+        assert_eq!(same_search.cursor(), 12);
+        assert!(!same_search.is_diff_only());
     }
 }
