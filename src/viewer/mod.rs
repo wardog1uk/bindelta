@@ -2,6 +2,7 @@ mod canvas;
 mod layout;
 mod prompt;
 mod render;
+mod rows;
 
 #[cfg(test)]
 pub(crate) use self::canvas::test_ansi;
@@ -10,6 +11,7 @@ use crate::diff::{DiffReport, Endianness, SearchMatch, SearchScope, parse_hex_pa
 
 use self::layout::{ChromeContext, HitTarget, Layout, PaneSide};
 use self::prompt::{LinePrompt, PromptEdit};
+use self::rows::{RowGeometry, RowProjection};
 
 const MOUSE_SCROLL_ROWS: isize = 3;
 
@@ -106,15 +108,6 @@ impl SearchMode {
             Self::Hex => "HEX",
         }
     }
-}
-
-/// A virtual row rendered in diff-only folded view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DisplayRow {
-    /// Actual file row index (`base = row_idx * stride`).
-    Data(usize),
-    /// Collapsed run of unchanged rows between diff regions.
-    Fold { skipped_rows: usize },
 }
 
 /// Parsed target from an interactive go-to-offset expression.
@@ -364,9 +357,7 @@ pub struct Viewer {
     overlay: Overlay,
     search: SearchState,
     endianness: Endianness,
-    diff_only: bool,
-    diff_display_stride: usize,
-    diff_display_rows: Vec<DisplayRow>,
+    rows: RowProjection,
 }
 
 impl Viewer {
@@ -383,9 +374,7 @@ impl Viewer {
             overlay: Overlay::None,
             search: SearchState::default(),
             endianness: Endianness::default(),
-            diff_only: false,
-            diff_display_stride: 0,
-            diff_display_rows: Vec::new(),
+            rows: RowProjection::default(),
         };
         viewer.clamp_scroll();
         viewer
@@ -448,10 +437,9 @@ impl Viewer {
             return false;
         }
         self.layout = Layout::compute(&self.diff, width, height);
-        if self.diff_only {
-            self.rebuild_diff_display_rows();
-            self.snap_cursor_to_diff_row();
-        }
+        let geom = self.row_geometry();
+        self.rows.sync_layout(&self.diff, geom);
+        self.cursor = self.rows.snap_cursor(self.cursor, geom);
         self.clamp_scroll();
         true
     }
@@ -478,27 +466,39 @@ impl Viewer {
     }
 
     pub(super) fn is_diff_only(&self) -> bool {
-        self.diff_only
+        self.rows.is_diff_only()
+    }
+
+    fn rows(&self) -> &RowProjection {
+        &self.rows
     }
 
     pub(super) fn overlay(&self) -> &Overlay {
         &self.overlay
     }
 
+    fn row_geometry(&self) -> RowGeometry {
+        RowGeometry::new(
+            self.layout.stride,
+            self.diff.max_len(),
+            self.layout.total_rows,
+            self.layout.body_rows,
+        )
+    }
+
     fn current_origin(&self) -> ViewOrigin {
         ViewOrigin {
             cursor: self.cursor,
             scroll_row: self.scroll_row,
-            diff_only: self.diff_only,
+            diff_only: self.rows.is_diff_only(),
         }
     }
 
     fn restore_origin(&mut self, origin: ViewOrigin) {
-        self.diff_only = origin.diff_only;
-        if self.diff_only {
-            self.rebuild_diff_display_rows();
-        }
+        let geom = self.row_geometry();
+        self.rows.set_diff_only(origin.diff_only, &self.diff, geom);
         self.cursor = origin.cursor.min(self.diff.max_len().saturating_sub(1));
+        self.cursor = self.rows.snap_cursor(self.cursor, geom);
         self.scroll_row = origin.scroll_row;
         self.clamp_scroll();
     }
@@ -541,10 +541,11 @@ impl Viewer {
     }
 
     fn toggle_diff_only(&mut self) -> bool {
-        self.diff_only = !self.diff_only;
-        if self.diff_only {
-            self.rebuild_diff_display_rows();
-            self.snap_cursor_to_diff_row();
+        let enabled = !self.rows.is_diff_only();
+        let geom = self.row_geometry();
+        self.rows.set_diff_only(enabled, &self.diff, geom);
+        if enabled {
+            self.cursor = self.rows.snap_cursor(self.cursor, geom);
             self.scroll_row = 0;
         }
         self.clamp_scroll();
@@ -743,61 +744,40 @@ impl Viewer {
     }
 
     fn navigate(&mut self, command: Navigation) -> bool {
-        let prev = (self.cursor, self.scroll_row, self.diff_only);
-        let layout = self.layout;
-
-        if self.diff_only {
-            self.navigate_diff_only(command, &layout);
-            self.clamp_scroll();
-            return (self.cursor, self.scroll_row, self.diff_only) != prev;
-        }
+        let prev = (self.cursor, self.scroll_row, self.rows.is_diff_only());
+        let geom = self.row_geometry();
 
         match command {
-            Navigation::MoveBytes(delta) => self.move_cursor_by(delta),
+            Navigation::MoveBytes(delta) => {
+                self.cursor = self.rows.step_bytes(self.cursor, delta, geom);
+            }
             Navigation::MoveRows(rows) => {
-                let delta = rows.saturating_mul(layout.stride as isize);
-                self.move_cursor_by(delta);
+                self.cursor = self.rows.step_rows(self.cursor, rows, geom);
             }
             Navigation::ScrollRows(rows) => {
-                if layout.body_rows == 0 || self.diff.max_len() == 0 {
-                    return false;
-                }
-                let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
-                self.scroll_row = if rows < 0 {
-                    self.scroll_row.saturating_sub(rows.unsigned_abs())
-                } else {
-                    self.scroll_row
-                        .saturating_add(rows as usize)
-                        .min(max_scroll)
-                };
-
-                let stride = layout.stride.max(1);
-                let cursor_row = self.cursor / stride;
-                let max_visible_row = self.scroll_row + layout.body_rows - 1;
-                if cursor_row < self.scroll_row || cursor_row > max_visible_row {
-                    let target_row = cursor_row.clamp(self.scroll_row, max_visible_row);
-                    let byte_col = self.cursor % stride;
-                    let max_idx = self.diff.max_len().saturating_sub(1);
-                    self.cursor = target_row
-                        .saturating_mul(stride)
-                        .saturating_add(byte_col)
-                        .min(max_idx);
-                }
+                let (new_scroll, new_cursor) =
+                    self.rows
+                        .scroll_viewport(self.scroll_row, self.cursor, rows, geom);
+                self.scroll_row = new_scroll;
+                self.cursor = new_cursor;
             }
             Navigation::PageUp => {
-                let step = layout.body_rows.max(1).saturating_mul(layout.stride);
-                self.cursor = self.cursor.saturating_sub(step);
+                let step = -(geom.body_rows.max(1) as isize);
+                self.cursor = self.rows.step_rows(self.cursor, step, geom);
             }
             Navigation::PageDown => {
-                let step = layout.body_rows.max(1).saturating_mul(layout.stride);
-                let max_idx = self.diff.max_len().saturating_sub(1);
-                self.cursor = self.cursor.saturating_add(step).min(max_idx);
+                let step = geom.body_rows.max(1) as isize;
+                self.cursor = self.rows.step_rows(self.cursor, step, geom);
             }
             Navigation::JumpStart => {
-                self.cursor = 0;
+                if let Some(off) = self.rows.first_offset(geom) {
+                    self.cursor = off;
+                }
             }
             Navigation::JumpEnd => {
-                self.cursor = self.diff.max_len().saturating_sub(1);
+                if let Some(off) = self.rows.last_offset(geom) {
+                    self.cursor = off;
+                }
             }
             Navigation::NextHunk => {
                 if let Some(off) = self.diff.next_hunk_start(self.cursor) {
@@ -811,18 +791,18 @@ impl Viewer {
             }
             Navigation::NextMatch => {
                 if let Some(off) = self.search.next_match_offset(self.cursor) {
-                    self.cursor = off;
+                    self.jump_cursor_to(off);
                 }
             }
             Navigation::PrevMatch => {
                 if let Some(off) = self.search.prev_match_offset(self.cursor) {
-                    self.cursor = off;
+                    self.jump_cursor_to(off);
                 }
             }
         }
 
         self.clamp_scroll();
-        (self.cursor, self.scroll_row, self.diff_only) != prev
+        (self.cursor, self.scroll_row, self.rows.is_diff_only()) != prev
     }
 
     fn click(&mut self, col: usize, row: usize) -> bool {
@@ -853,9 +833,9 @@ impl Viewer {
                 true
             }
             Some(HitTarget::SummaryMinimap { offset }) => {
-                let prev = (self.cursor, self.diff_only);
+                let prev = (self.cursor, self.rows.is_diff_only());
                 self.jump_cursor_to(offset);
-                (self.cursor, self.diff_only) != prev
+                (self.cursor, self.rows.is_diff_only()) != prev
             }
             Some(HitTarget::InspectorEndianBadge) => self.toggle_endianness(),
             Some(HitTarget::SwapSides) => self.swap_sides(),
@@ -890,14 +870,9 @@ impl Viewer {
             PaneSide::Right => self.diff.right.bytes.len(),
         };
 
-        let file_row = if self.diff_only {
-            match self.diff_display_rows.get(self.scroll_row + vis_row)? {
-                DisplayRow::Data(file_row) => *file_row,
-                DisplayRow::Fold { .. } => return None,
-            }
-        } else {
-            self.scroll_row + vis_row
-        };
+        let file_row = self
+            .rows
+            .file_row_at_display(self.scroll_row + vis_row, self.layout.total_rows)?;
         let offset = file_row
             .checked_mul(self.layout.stride)?
             .checked_add(byte_col)?;
@@ -924,21 +899,10 @@ impl Viewer {
         &self.search
     }
 
-    pub(super) fn diff_display_rows(&self) -> &[DisplayRow] {
-        &self.diff_display_rows
-    }
-
     fn jump_cursor_to(&mut self, offset: usize) {
         self.cursor = offset.min(self.diff.max_len().saturating_sub(1));
-        if self.diff_only {
-            let stride = self.layout.stride.max(1);
-            if self
-                .display_index_for_file_row(self.cursor / stride)
-                .is_none()
-            {
-                self.diff_only = false;
-            }
-        }
+        let geom = self.row_geometry();
+        self.rows.exit_diff_only_if_hidden(self.cursor, geom);
         self.clamp_scroll();
     }
 
@@ -1040,250 +1004,9 @@ impl Viewer {
         self.layout = Layout::compute(&self.diff, self.layout.width, self.layout.height);
     }
 
-    fn rebuild_diff_display_rows(&mut self) {
-        let stride = self.layout.stride.max(1);
-        let total_rows = self.layout.total_rows;
-        if self.diff_display_stride == stride && !self.diff_display_rows.is_empty() {
-            return;
-        }
-        self.diff_display_stride = stride;
-        self.diff_display_rows.clear();
-
-        let diff_rows = self.diff.diff_rows(stride);
-        if diff_rows.is_empty() {
-            return;
-        }
-        if diff_rows[0] > 0 {
-            self.diff_display_rows.push(DisplayRow::Fold {
-                skipped_rows: diff_rows[0],
-            });
-        }
-        for (i, &file_row) in diff_rows.iter().enumerate() {
-            if i > 0 && file_row > diff_rows[i - 1] + 1 {
-                self.diff_display_rows.push(DisplayRow::Fold {
-                    skipped_rows: file_row - diff_rows[i - 1] - 1,
-                });
-            }
-            self.diff_display_rows.push(DisplayRow::Data(file_row));
-        }
-        if let Some(&last) = diff_rows.last()
-            && last + 1 < total_rows
-        {
-            self.diff_display_rows.push(DisplayRow::Fold {
-                skipped_rows: total_rows - (last + 1),
-            });
-        }
-    }
-
-    fn display_index_for_file_row(&self, file_row: usize) -> Option<usize> {
-        self.diff_display_rows
-            .iter()
-            .position(|&r| r == DisplayRow::Data(file_row))
-    }
-
-    fn nearest_diff_file_row(&self, target_row: usize) -> Option<usize> {
-        self.diff_display_rows
-            .iter()
-            .filter_map(|&r| match r {
-                DisplayRow::Data(fr) => Some(fr),
-                DisplayRow::Fold { .. } => None,
-            })
-            .min_by_key(|&fr| fr.abs_diff(target_row))
-    }
-
-    fn snap_cursor_to_diff_row(&mut self) {
-        let stride = self.layout.stride.max(1);
-        let cur_file_row = self.cursor / stride;
-        if self.display_index_for_file_row(cur_file_row).is_none()
-            && let Some(target_row) = self.nearest_diff_file_row(cur_file_row)
-        {
-            let byte_col = self.cursor % stride;
-            let max_idx = self.diff.max_len().saturating_sub(1);
-            self.cursor = (target_row * stride + byte_col).min(max_idx);
-        }
-    }
-
-    fn navigate_diff_only(&mut self, command: Navigation, layout: &Layout) {
-        match command {
-            Navigation::NextMatch => {
-                if let Some(off) = self.search.next_match_offset(self.cursor) {
-                    self.jump_cursor_to(off);
-                }
-                return;
-            }
-            Navigation::PrevMatch => {
-                if let Some(off) = self.search.prev_match_offset(self.cursor) {
-                    self.jump_cursor_to(off);
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        let stride = layout.stride.max(1);
-        let max_idx = self.diff.max_len().saturating_sub(1);
-        let data_rows: Vec<usize> = self
-            .diff_display_rows
-            .iter()
-            .filter_map(|&r| match r {
-                DisplayRow::Data(fr) => Some(fr),
-                DisplayRow::Fold { .. } => None,
-            })
-            .collect();
-
-        if data_rows.is_empty() {
-            return;
-        }
-
-        let cur_row = self.cursor / stride;
-        let cur_col = self.cursor % stride;
-        let cur_pos = data_rows
-            .binary_search(&cur_row)
-            .unwrap_or_else(|i| i.min(data_rows.len() - 1));
-
-        match command {
-            Navigation::MoveBytes(delta) => {
-                if delta < 0 {
-                    let steps = delta.unsigned_abs();
-                    if cur_col >= steps {
-                        self.cursor =
-                            (data_rows[cur_pos] * stride + (cur_col - steps)).min(max_idx);
-                    } else if cur_pos > 0 {
-                        let prev_row = data_rows[cur_pos - 1];
-                        self.cursor = (prev_row * stride + stride - 1).min(max_idx);
-                    } else {
-                        self.cursor = (data_rows[0] * stride).min(max_idx);
-                    }
-                } else if delta > 0 {
-                    let steps = delta as usize;
-                    let row_end = ((data_rows[cur_pos] + 1) * stride - 1).min(max_idx);
-                    let candidate = data_rows[cur_pos] * stride + cur_col + steps;
-                    if candidate <= row_end {
-                        self.cursor = candidate;
-                    } else if cur_pos + 1 < data_rows.len() {
-                        self.cursor = (data_rows[cur_pos + 1] * stride).min(max_idx);
-                    } else {
-                        self.cursor = row_end;
-                    }
-                }
-            }
-            Navigation::MoveRows(rows) => {
-                let target_pos = if rows < 0 {
-                    cur_pos.saturating_sub(rows.unsigned_abs())
-                } else {
-                    cur_pos
-                        .saturating_add(rows as usize)
-                        .min(data_rows.len() - 1)
-                };
-                self.cursor = (data_rows[target_pos] * stride + cur_col).min(max_idx);
-            }
-            Navigation::ScrollRows(rows) => {
-                if layout.body_rows == 0 {
-                    return;
-                }
-                let max_scroll = self
-                    .diff_display_rows
-                    .len()
-                    .saturating_sub(layout.body_rows);
-                self.scroll_row = if rows < 0 {
-                    self.scroll_row.saturating_sub(rows.unsigned_abs())
-                } else {
-                    self.scroll_row
-                        .saturating_add(rows as usize)
-                        .min(max_scroll)
-                };
-                let cur_disp = self.display_index_for_file_row(cur_row).unwrap_or(0);
-                let max_vis = (self.scroll_row + layout.body_rows)
-                    .min(self.diff_display_rows.len())
-                    .saturating_sub(1);
-                if cur_disp < self.scroll_row || cur_disp > max_vis {
-                    let vis_slice = &self.diff_display_rows[self.scroll_row..=max_vis];
-                    let target_row = if cur_disp < self.scroll_row {
-                        vis_slice.iter().find_map(|&r| match r {
-                            DisplayRow::Data(fr) => Some(fr),
-                            DisplayRow::Fold { .. } => None,
-                        })
-                    } else {
-                        vis_slice.iter().rev().find_map(|&r| match r {
-                            DisplayRow::Data(fr) => Some(fr),
-                            DisplayRow::Fold { .. } => None,
-                        })
-                    };
-                    if let Some(fr) = target_row {
-                        self.cursor = (fr * stride + cur_col).min(max_idx);
-                    }
-                }
-            }
-            Navigation::PageUp => {
-                let step = layout.body_rows.max(1);
-                let target_pos = cur_pos.saturating_sub(step);
-                self.cursor = (data_rows[target_pos] * stride + cur_col).min(max_idx);
-            }
-            Navigation::PageDown => {
-                let step = layout.body_rows.max(1);
-                let target_pos = cur_pos.saturating_add(step).min(data_rows.len() - 1);
-                self.cursor = (data_rows[target_pos] * stride + cur_col).min(max_idx);
-            }
-            Navigation::JumpStart => {
-                self.cursor = (data_rows[0] * stride).min(max_idx);
-            }
-            Navigation::JumpEnd => {
-                let last_row = *data_rows.last().unwrap();
-                self.cursor = ((last_row + 1) * stride - 1).min(max_idx);
-            }
-            Navigation::NextHunk => {
-                if let Some(off) = self.diff.next_hunk_start(self.cursor) {
-                    self.cursor = off;
-                }
-            }
-            Navigation::PrevHunk => {
-                if let Some(off) = self.diff.prev_hunk_start(self.cursor) {
-                    self.cursor = off;
-                }
-            }
-            Navigation::NextMatch | Navigation::PrevMatch => {}
-        }
-    }
-
     fn clamp_scroll(&mut self) {
-        let layout = self.layout;
-        if layout.body_rows == 0 || self.diff.max_len() == 0 {
-            self.scroll_row = 0;
-            return;
-        }
-        if self.diff_only {
-            let total_disp = self.diff_display_rows.len();
-            let max_scroll = total_disp.saturating_sub(layout.body_rows);
-            self.scroll_row = self.scroll_row.min(max_scroll);
-            let cursor_file_row = self.cursor / layout.stride.max(1);
-            if let Some(cursor_disp) = self.display_index_for_file_row(cursor_file_row) {
-                if cursor_disp < self.scroll_row {
-                    self.scroll_row = cursor_disp;
-                } else if cursor_disp >= self.scroll_row + layout.body_rows {
-                    self.scroll_row = (cursor_disp + 1 - layout.body_rows).min(max_scroll);
-                }
-            }
-            return;
-        }
-
-        let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
-        self.scroll_row = self.scroll_row.min(max_scroll);
-
-        let cursor_row = self.cursor / layout.stride.max(1);
-        if cursor_row < self.scroll_row {
-            self.scroll_row = cursor_row;
-        } else if cursor_row >= self.scroll_row + layout.body_rows {
-            self.scroll_row = (cursor_row + 1 - layout.body_rows).min(max_scroll);
-        }
-    }
-
-    fn move_cursor_by(&mut self, delta: isize) {
-        let max_idx = self.diff.max_len().saturating_sub(1);
-        self.cursor = if delta < 0 {
-            self.cursor.saturating_sub(delta.unsigned_abs())
-        } else {
-            self.cursor.saturating_add(delta as usize).min(max_idx)
-        };
+        let geom = self.row_geometry();
+        self.scroll_row = self.rows.clamp_scroll(self.scroll_row, self.cursor, geom);
     }
 }
 
@@ -3589,5 +3312,133 @@ mod tests {
         assert_eq!(viewer.cursor(), origin_cursor);
         assert_eq!(viewer.scroll_row(), origin_scroll);
         assert!(viewer.is_diff_only());
+
+        // If a stride-changing resize (16 -> 8) folds the origin's half-row while Goto is open,
+        // cancelling snaps the restored cursor onto a visible differing row rather than stranding it.
+        // Move cursor to the second half of the differing 16-byte row (origin_cursor + 10 is equal).
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        for _ in 0..10 {
+            assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
+        }
+        assert_eq!(viewer.cursor(), 4 * 16 + 10);
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        assert!(viewer.resize(80, 20)); // stride 16 -> 8; 8-byte row 9 (offsets 72..80) is unchanged
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(viewer.is_diff_only());
+        assert!(
+            viewer
+                .rows()
+                .display_index_of(viewer.cursor() / 8, viewer.layout().total_rows)
+                .is_some(),
+            "restored cursor after stride resize must sit on a visible differing row"
+        );
+    }
+
+    #[test]
+    fn row_projection_unifies_byte_stepping_page_scroll_and_wheel_across_folds() {
+        let left = vec![0x10u8; 4096]; // 256 rows at stride 16
+        let mut right = left.clone();
+        // Create 20 separated differing rows: rows 2, 6, 10, ..., 78.
+        for i in 0..20usize {
+            let row = 2 + i * 4;
+            right[row * 16 + 3] = 0xAA;
+        }
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 160, 20);
+        assert_eq!(viewer.cursor(), 2 * 16 + 3);
+
+        // Enter diff-only mode: cursor stays on row 2 col 3.
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert!(viewer.is_diff_only());
+        assert_eq!(viewer.cursor(), 2 * 16 + 3);
+
+        // Byte stepping across fold boundary: move to start of row 2 (col 0), left clamps at row 2 col 0.
+        for _ in 0..3 {
+            assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        }
+        assert_eq!(viewer.cursor(), 2 * 16);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Unchanged);
+
+        // Move to end of row 2 (col 15), one more Right jumps across fold to row 6 col 0,
+        // and Left jumps right back across the fold to row 2 col 15.
+        for _ in 0..15 {
+            assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
+        }
+        assert_eq!(viewer.cursor(), 2 * 16 + 15);
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 6 * 16);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 2 * 16 + 15);
+
+        // PageDown preserves byte column (col 15) across folds; PageUp returns to row 2 col 15.
+        assert_eq!(viewer.handle_key(Key::PageDown), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor() % 16, 15);
+        assert!(viewer.cursor() / 16 > 6);
+        assert_eq!(viewer.handle_key(Key::PageUp), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 2 * 16 + 15);
+
+        // Scroll wheel shifts folded display rows and pulls cursor into view preserving col 15.
+        let scroll_before = viewer.scroll_row();
+        for _ in 0..5 {
+            assert_eq!(
+                viewer.handle_mouse(MouseEvent::ScrollDown { col: 10, row: 10 }),
+                InputOutcome::Redraw
+            );
+        }
+        assert!(viewer.scroll_row() > scroll_before);
+        assert_eq!(viewer.cursor() % 16, 15);
+        assert!(viewer.cursor() / 16 > 2);
+
+        // Scroll wheel up reaches display row 0 (leading fold divider) cleanly.
+        for _ in 0..6 {
+            let _ = viewer.handle_mouse(MouseEvent::ScrollUp { col: 10, row: 10 });
+        }
+        assert_eq!(viewer.scroll_row(), 0);
+
+        // Home and End jump to first and last differing row boundaries.
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 78 * 16 + 15);
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 2 * 16);
+    }
+
+    #[test]
+    fn identical_files_in_diff_only_mode_ignore_navigation_and_scroll_cleanly() {
+        let data = vec![0x55u8; 256];
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", data.clone()),
+            FileData::from_bytes("b.bin", data),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert!(viewer.is_diff_only());
+
+        for key in [
+            Key::Left,
+            Key::Right,
+            Key::Up,
+            Key::Down,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Home,
+            Key::End,
+            Key::Tab,
+            Key::BackTab,
+        ] {
+            assert_eq!(viewer.handle_key(key), InputOutcome::Unchanged);
+        }
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollDown { col: 5, row: 5 }),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollUp { col: 5, row: 5 }),
+            InputOutcome::Unchanged
+        );
+        assert!(strip_ansi(&viewer.render_frame()).contains("<no differences (d for full)>"));
     }
 }

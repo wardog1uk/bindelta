@@ -15,7 +15,8 @@ use super::layout::{
     SEARCH_BRAND_LABEL, SearchBarLayout, SummaryBarText,
 };
 use super::prompt::LinePrompt;
-use super::{DisplayRow, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
+use super::rows::DisplayRow;
+use super::{GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -501,13 +502,9 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let left_footer = format!("H={:.2} · #{:08X}", diff.left.entropy, diff.left.hash);
     let right_footer = format!("H={:.2} · #{:08X}", diff.right.entropy, diff.right.hash);
     let stride_label = format!("{}B/row", layout.stride);
-    let diff_only = viewer.is_diff_only();
-    let diff_rows = viewer.diff_display_rows();
-    let sb_total_rows = if diff_only {
-        diff_rows.len()
-    } else {
-        layout.total_rows
-    };
+    let rows = viewer.rows();
+    let diff_only = rows.is_diff_only();
+    let sb_total_rows = rows.display_len(layout.total_rows);
     let cur_row_label = if layout.total_rows == 0 {
         "row 0/0".to_string()
     } else if diff_only {
@@ -565,132 +562,79 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let dim_gutter = Style::new(FG_DIM, BG_CANVAS);
     let active_match_idx = viewer.search().active_match_index(cursor);
 
+    let paint_placeholder_row = |canvas: &mut Canvas, y: usize, label: &str| {
+        if !left_inner.is_empty() {
+            canvas.put_str(
+                left_pane.offset_x,
+                y,
+                left_inner.right(),
+                label,
+                dim_surface,
+            );
+        }
+        if !right_inner.is_empty() {
+            canvas.put_str(
+                right_pane.offset_x,
+                y,
+                right_inner.right(),
+                label,
+                dim_surface,
+            );
+        }
+        if !gutter.outer.is_empty() {
+            canvas.set(gutter.center_x, y, '·', dim_gutter);
+        }
+    };
+
     for r in 0..layout.body_rows {
         let row_idx = scroll_row + r;
         let y = layout.data_row_y(r);
 
-        if max_len == 0 {
-            let label = if r == 0 { "<empty>" } else { "~" };
-            if !left_inner.is_empty() {
-                canvas.put_str(
-                    left_pane.offset_x,
-                    y,
-                    left_inner.right(),
-                    label,
-                    dim_surface,
-                );
-            }
-            if !right_inner.is_empty() {
-                canvas.put_str(
-                    right_pane.offset_x,
-                    y,
-                    right_inner.right(),
-                    label,
-                    dim_surface,
-                );
-            }
-            if !gutter.outer.is_empty() {
-                canvas.set(gutter.center_x, y, '·', dim_gutter);
-            }
+        if max_len == 0 || !rows.has_data_rows(layout.total_rows) {
+            let label = if r == 0 {
+                if max_len == 0 {
+                    "<empty>"
+                } else {
+                    "<no differences (d for full)>"
+                }
+            } else {
+                "~"
+            };
+            paint_placeholder_row(canvas, y, label);
             continue;
         }
 
-        let file_row_idx = if diff_only {
-            if diff_rows.is_empty() {
-                let label = if r == 0 {
-                    "<no differences (d for full)>"
-                } else {
-                    "~"
-                };
+        let file_row_idx = match rows.display_row_at(row_idx, layout.total_rows) {
+            Some(DisplayRow::Data(fr)) => fr,
+            Some(DisplayRow::Fold { skipped_rows }) => {
+                let fold_label = format!(
+                    "··· {skipped_rows} unchanged row{} ···",
+                    if skipped_rows == 1 { "" } else { "s" }
+                );
+                let fold_spans = [Span::new(&fold_label, FG_DIM)];
                 if !left_inner.is_empty() {
-                    canvas.put_str(
-                        left_pane.offset_x,
-                        y,
-                        left_inner.right(),
-                        label,
-                        dim_surface,
+                    canvas.put_spans_centered(
+                        Rect::new(left_inner.x, y, left_inner.w, 1),
+                        &fold_spans,
+                        BG_SURFACE,
                     );
                 }
                 if !right_inner.is_empty() {
-                    canvas.put_str(
-                        right_pane.offset_x,
-                        y,
-                        right_inner.right(),
-                        label,
-                        dim_surface,
+                    canvas.put_spans_centered(
+                        Rect::new(right_inner.x, y, right_inner.w, 1),
+                        &fold_spans,
+                        BG_SURFACE,
                     );
                 }
                 if !gutter.outer.is_empty() {
-                    canvas.set(gutter.center_x, y, '·', dim_gutter);
+                    canvas.set(gutter.center_x, y, '⋮', dim_gutter);
                 }
                 continue;
             }
-            match diff_rows.get(row_idx).copied() {
-                Some(DisplayRow::Data(fr)) => fr,
-                Some(DisplayRow::Fold { skipped_rows }) => {
-                    let fold_label = format!(
-                        "··· {skipped_rows} unchanged row{} ···",
-                        if skipped_rows == 1 { "" } else { "s" }
-                    );
-                    let fold_spans = [Span::new(&fold_label, FG_DIM)];
-                    if !left_inner.is_empty() {
-                        canvas.put_spans_centered(
-                            Rect::new(left_inner.x, y, left_inner.w, 1),
-                            &fold_spans,
-                            BG_SURFACE,
-                        );
-                    }
-                    if !right_inner.is_empty() {
-                        canvas.put_spans_centered(
-                            Rect::new(right_inner.x, y, right_inner.w, 1),
-                            &fold_spans,
-                            BG_SURFACE,
-                        );
-                    }
-                    if !gutter.outer.is_empty() {
-                        canvas.set(gutter.center_x, y, '⋮', dim_gutter);
-                    }
-                    continue;
-                }
-                None => {
-                    if !left_inner.is_empty() {
-                        canvas.put_str(left_pane.offset_x, y, left_inner.right(), "~", dim_surface);
-                    }
-                    if !right_inner.is_empty() {
-                        canvas.put_str(
-                            right_pane.offset_x,
-                            y,
-                            right_inner.right(),
-                            "~",
-                            dim_surface,
-                        );
-                    }
-                    if !gutter.outer.is_empty() {
-                        canvas.set(gutter.center_x, y, '·', dim_gutter);
-                    }
-                    continue;
-                }
-            }
-        } else {
-            if row_idx >= layout.total_rows {
-                if !left_inner.is_empty() {
-                    canvas.put_str(left_pane.offset_x, y, left_inner.right(), "~", dim_surface);
-                }
-                if !right_inner.is_empty() {
-                    canvas.put_str(
-                        right_pane.offset_x,
-                        y,
-                        right_inner.right(),
-                        "~",
-                        dim_surface,
-                    );
-                }
-                if !gutter.outer.is_empty() {
-                    canvas.set(gutter.center_x, y, '·', dim_gutter);
-                }
+            None => {
+                paint_placeholder_row(canvas, y, "~");
                 continue;
             }
-            row_idx
         };
 
         let base = file_row_idx * layout.stride;
