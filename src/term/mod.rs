@@ -24,6 +24,15 @@ const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l
 #[cfg(windows)]
 const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m";
 
+/// Decode an ASCII control byte (`0x01..=0x1A`) into [`Key::Ctrl`] (`'a'..='z'`),
+/// excluding `Backspace` (`0x08`), `Tab` (`0x09`), and `Enter` (`0x0A` / `0x0D`).
+pub(super) fn decode_ctrl_byte(byte: u8) -> Option<Key> {
+    match byte {
+        0x08 | 0x09 | 0x0A | 0x0D => None,
+        0x01..=0x1A => Some(Key::Ctrl((b'a' + (byte - 1)) as char)),
+        _ => None,
+    }
+}
 /// Normalized input or viewport event delivered across the **Terminal** seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalEvent {
@@ -1007,5 +1016,73 @@ mod tests {
             "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;1Hrow0\x1b[2;1Hrow1\x1b[?2026l"
         );
         assert_eq!(fake.writes[4].as_bytes(), ANSI_EXIT);
+    }
+    #[test]
+    fn decode_ctrl_byte_maps_c0_letters_and_excludes_special_keys() {
+        assert_eq!(decode_ctrl_byte(0x01), Some(Key::Ctrl('a')));
+        assert_eq!(decode_ctrl_byte(0x03), Some(Key::Ctrl('c')));
+        assert_eq!(decode_ctrl_byte(0x0B), Some(Key::Ctrl('k')));
+        assert_eq!(decode_ctrl_byte(0x1A), Some(Key::Ctrl('z')));
+
+        for byte in 0x01..=0x1Au8 {
+            match byte {
+                0x08 | 0x09 | 0x0A | 0x0D => assert_eq!(decode_ctrl_byte(byte), None),
+                _ => assert_eq!(
+                    decode_ctrl_byte(byte),
+                    Some(Key::Ctrl((b'a' + (byte - 1)) as char))
+                ),
+            }
+        }
+
+        for byte in [0x00, 0x1B, 0x1C, 0x1F, 0x20, 0x7F, 0xFF] {
+            assert_eq!(decode_ctrl_byte(byte), None);
+        }
+    }
+
+    #[test]
+    fn unbound_ctrl_keys_are_ignored_across_session_modes() {
+        let mut viewer = sample_viewer();
+        let initial_cursor = viewer.cursor();
+        let mut fake = FakeTerminal::new(
+            (120, 24),
+            [
+                // Normal mode: unbound Ctrl keys produce no redraw and keep cursor unchanged.
+                vec![
+                    TerminalEvent::Key(Key::Ctrl('a')),
+                    TerminalEvent::Key(Key::Ctrl('k')),
+                    TerminalEvent::Key(Key::Ctrl('z')),
+                ],
+                // Search mode: unbound Ctrl keys are ignored without altering search state.
+                vec![
+                    TerminalEvent::Key(Key::Char('/')),
+                    TerminalEvent::Key(Key::Ctrl('a')),
+                    TerminalEvent::Key(Key::Ctrl('k')),
+                    TerminalEvent::Key(Key::Ctrl('z')),
+                    TerminalEvent::Key(Key::Escape),
+                ],
+                // Go-to-offset mode: unbound Ctrl keys are ignored.
+                vec![
+                    TerminalEvent::Key(Key::Char(':')),
+                    TerminalEvent::Key(Key::Ctrl('a')),
+                    TerminalEvent::Key(Key::Ctrl('k')),
+                    TerminalEvent::Key(Key::Ctrl('z')),
+                    TerminalEvent::Key(Key::Escape),
+                ],
+                // Help modal: unbound Ctrl keys do not close help or exit.
+                vec![
+                    TerminalEvent::Key(Key::Char('?')),
+                    TerminalEvent::Key(Key::Ctrl('a')),
+                    TerminalEvent::Key(Key::Ctrl('k')),
+                    TerminalEvent::Key(Key::Ctrl('z')),
+                ],
+                vec![TerminalEvent::Key(Key::Escape)],
+                vec![TerminalEvent::Key(Key::Char('q'))],
+            ],
+        );
+
+        run_session_with(&mut fake, &mut viewer).unwrap();
+
+        assert_eq!(viewer.cursor(), initial_cursor);
+        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
     }
 }

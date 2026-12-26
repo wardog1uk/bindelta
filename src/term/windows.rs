@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::zeroed;
 
-use super::{Key, MouseEvent, OsEvent};
+use super::{Key, MouseEvent, OsEvent, decode_ctrl_byte};
 
 type Handle = *mut c_void;
 
@@ -48,14 +48,6 @@ const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
-const VK_C: u16 = 0x43;
-const VK_D: u16 = 0x44;
-const VK_F: u16 = 0x46;
-const VK_G: u16 = 0x47;
-const VK_N: u16 = 0x4E;
-const VK_P: u16 = 0x50;
-const VK_U: u16 = 0x55;
-const VK_X: u16 = 0x58;
 
 const CP_UTF8: u32 = 65001;
 
@@ -259,28 +251,15 @@ fn decode_key_event(key: &KeyEventRecord) -> Option<Key> {
     let alt = (key.dw_control_key_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
     let shift = (key.dw_control_key_state & SHIFT_PRESSED) != 0;
 
-    match key.u_char {
-        0x03 => return Some(Key::Ctrl('c')),
-        0x04 => return Some(Key::Ctrl('d')),
-        0x06 => return Some(Key::Ctrl('f')),
-        0x07 => return Some(Key::Ctrl('g')),
-        0x0E => return Some(Key::Ctrl('n')),
-        0x10 => return Some(Key::Ctrl('p')),
-        0x15 => return Some(Key::Ctrl('u')),
-        0x18 => return Some(Key::Ctrl('x')),
-        _ => {}
+    if let Ok(byte) = u8::try_from(key.u_char)
+        && let Some(ctrl_key) = decode_ctrl_byte(byte)
+    {
+        return Some(ctrl_key);
     }
 
     if ctrl && !alt {
         return match key.w_virtual_key_code {
-            VK_C => Some(Key::Ctrl('c')),
-            VK_D => Some(Key::Ctrl('d')),
-            VK_F => Some(Key::Ctrl('f')),
-            VK_G => Some(Key::Ctrl('g')),
-            VK_N => Some(Key::Ctrl('n')),
-            VK_P => Some(Key::Ctrl('p')),
-            VK_U => Some(Key::Ctrl('u')),
-            VK_X => Some(Key::Ctrl('x')),
+            vk @ 0x41..=0x5A => Some(Key::Ctrl((b'a' + (vk - 0x41) as u8) as char)),
             _ => None,
         };
     }
@@ -501,15 +480,15 @@ mod tests {
             Some(Key::Escape)
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_C, 0x03, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'C'), 0x03, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('c'))
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_U, 0x15, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'U'), 0x15, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('u'))
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_D, 0x04, RIGHT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'D'), 0x04, RIGHT_CTRL_PRESSED)),
             Some(Key::Ctrl('d'))
         );
 
@@ -571,24 +550,105 @@ mod tests {
             Some(Key::Delete)
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_F, 0x06, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'F'), 0x06, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('f'))
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_G, 0x07, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'G'), 0x07, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('g'))
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_N, 0x0E, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'N'), 0x0E, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('n'))
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_P, 0x10, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'P'), 0x10, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('p'))
         );
         assert_eq!(
-            decode_key_event(&make_key(true, VK_X, 0x18, LEFT_CTRL_PRESSED)),
+            decode_key_event(&make_key(true, u16::from(b'X'), 0x18, LEFT_CTRL_PRESSED)),
             Some(Key::Ctrl('x'))
+        );
+    }
+
+    #[test]
+    fn win32_key_decoder_generalizes_ctrl_a_through_z_and_preserves_special_keys() {
+        let make_key = |vk: u16, ch: u16, mods: u32| KeyEventRecord {
+            b_key_down: 1,
+            w_repeat_count: 1,
+            w_virtual_key_code: vk,
+            w_virtual_scan_code: 0,
+            u_char: ch,
+            dw_control_key_state: mods,
+        };
+
+        // Representative previously-unlisted Ctrl letters via control char and via VK code.
+        assert_eq!(
+            decode_key_event(&make_key(0, 0x01, 0)),
+            Some(Key::Ctrl('a'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(0, 0x0B, 0)),
+            Some(Key::Ctrl('k'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(0, 0x1A, 0)),
+            Some(Key::Ctrl('z'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(u16::from(b'A'), 0, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('a'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(u16::from(b'K'), 0, RIGHT_CTRL_PRESSED)),
+            Some(Key::Ctrl('k'))
+        );
+        assert_eq!(
+            decode_key_event(&make_key(u16::from(b'Z'), 0, LEFT_CTRL_PRESSED)),
+            Some(Key::Ctrl('z'))
+        );
+
+        // Full 0x01..=0x1A control-char range preserves Backspace/Tab/Enter.
+        for byte in 0x01..=0x1Au8 {
+            let expected = match byte {
+                0x08 => Key::Backspace,
+                0x09 => Key::Tab,
+                0x0A | 0x0D => Key::Enter,
+                _ => Key::Ctrl((b'a' + (byte - 1)) as char),
+            };
+            assert_eq!(
+                decode_key_event(&make_key(0, u16::from(byte), 0)),
+                Some(expected),
+                "u_char 0x{byte:02X}"
+            );
+        }
+
+        // Full 0x41..=0x5A virtual-key range with Ctrl (and without Alt) decodes Ctrl+A..Z.
+        for vk in 0x41..=0x5Au16 {
+            let expected = Key::Ctrl((b'a' + (vk - 0x41) as u8) as char);
+            assert_eq!(
+                decode_key_event(&make_key(vk, 0, LEFT_CTRL_PRESSED)),
+                Some(expected),
+                "vk 0x{vk:02X}"
+            );
+        }
+
+        // Ctrl+Alt+letter (e.g. AltGr) and Ctrl+non-letter are ignored; non-ASCII UTF-16 is not truncated.
+        assert_eq!(
+            decode_key_event(&make_key(
+                u16::from(b'A'),
+                0,
+                LEFT_CTRL_PRESSED | LEFT_ALT_PRESSED
+            )),
+            None
+        );
+        assert_eq!(
+            decode_key_event(&make_key(VK_BACK, 0x7F, LEFT_CTRL_PRESSED)),
+            None
+        );
+        assert_eq!(
+            decode_key_event(&make_key(0, 0x0101, 0)),
+            Some(Key::Char('\u{0101}'))
         );
     }
 

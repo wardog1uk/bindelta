@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 
-use super::{Key, MouseEvent, OsEvent};
+use super::{Key, MouseEvent, OsEvent, decode_ctrl_byte};
 
 mod sys {
     use std::ffi::{c_int, c_short, c_ushort};
@@ -482,36 +482,10 @@ fn decode_vt_stream(buf: &[u8], out: &mut Vec<OsEvent>) -> usize {
                 out.push(OsEvent::Key(Key::Backspace));
                 i += 1;
             }
-            0x03 => {
-                out.push(OsEvent::Key(Key::Ctrl('c')));
-                i += 1;
-            }
-            0x04 => {
-                out.push(OsEvent::Key(Key::Ctrl('d')));
-                i += 1;
-            }
-            0x06 => {
-                out.push(OsEvent::Key(Key::Ctrl('f')));
-                i += 1;
-            }
-            0x07 => {
-                out.push(OsEvent::Key(Key::Ctrl('g')));
-                i += 1;
-            }
-            0x0E => {
-                out.push(OsEvent::Key(Key::Ctrl('n')));
-                i += 1;
-            }
-            0x10 => {
-                out.push(OsEvent::Key(Key::Ctrl('p')));
-                i += 1;
-            }
-            0x15 => {
-                out.push(OsEvent::Key(Key::Ctrl('u')));
-                i += 1;
-            }
-            0x18 => {
-                out.push(OsEvent::Key(Key::Ctrl('x')));
+            b @ 0x01..=0x1A => {
+                if let Some(key) = decode_ctrl_byte(b) {
+                    out.push(OsEvent::Key(key));
+                }
                 i += 1;
             }
             b @ 0x20..=0x7E => {
@@ -708,6 +682,36 @@ mod tests {
         pending.drain(..consumed);
         assert_eq!(out, vec![OsEvent::Key(Key::Char('é'))]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn decodes_generic_ctrl_letters_and_preserves_special_control_bytes() {
+        assert_eq!(
+            decode(&[0x01, 0x0B, 0x1A]),
+            vec![Key::Ctrl('a'), Key::Ctrl('k'), Key::Ctrl('z')]
+        );
+        assert_eq!(
+            decode(&[0x08, 0x7F, 0x09, 0x0A, 0x0D]),
+            vec![
+                Key::Backspace,
+                Key::Backspace,
+                Key::Tab,
+                Key::Enter,
+                Key::Enter,
+            ]
+        );
+        assert_eq!(decode(&[0x1B]), vec![Key::Escape]);
+        assert_eq!(decode(&[0x00, 0x1C, 0x1D, 0x1E, 0x1F]), Vec::<Key>::new());
+
+        for byte in 0x01..=0x1Au8 {
+            let expected = match byte {
+                0x08 => Key::Backspace,
+                0x09 => Key::Tab,
+                0x0A | 0x0D => Key::Enter,
+                _ => Key::Ctrl((b'a' + (byte - 1)) as char),
+            };
+            assert_eq!(decode(&[byte]), vec![expected], "byte 0x{byte:02X}");
+        }
     }
 
     #[test]
