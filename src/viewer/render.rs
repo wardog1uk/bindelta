@@ -9,7 +9,7 @@ use super::canvas::{
     FG_MOD, FG_MUTED, FG_PRIMARY, FG_RIGHT, FG_SKY, FG_VIOLET, FG_WHITE, Span, Style, spans_width,
 };
 use super::layout::{Layout, Rect};
-use super::{DisplayRow, Endianness, MatchHighlight, SearchMode, Viewer};
+use super::{DisplayRow, Endianness, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -35,7 +35,7 @@ pub(super) fn render_frame(viewer: &Viewer) -> String {
     if !layout.status.is_empty() {
         paint_status_bar(&mut canvas, viewer, &layout);
     }
-    if viewer.is_help_open() {
+    if matches!(viewer.overlay(), Overlay::Help) {
         paint_help_modal(&mut canvas, &layout);
     }
 
@@ -1029,7 +1029,7 @@ fn format_match_counter(viewer: &Viewer) -> (String, Color, bool) {
     }
 }
 
-fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, status: Rect) {
+fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize, status: Rect) {
     let search = viewer.search();
     canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
 
@@ -1092,7 +1092,7 @@ fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, status: Rect) {
         canvas.fill_rect(Rect::new(input_x, y, input_w, 1), field_style);
 
         let chars: Vec<char> = search.query.chars().collect();
-        let cursor_idx = search.query[..search.input_pos.min(search.query.len())]
+        let cursor_idx = search.query[..input_pos.min(search.query.len())]
             .chars()
             .count();
         let scroll_chars = if cursor_idx >= input_w {
@@ -1190,9 +1190,8 @@ fn paint_active_search_bar(canvas: &mut Canvas, viewer: &Viewer, status: Rect) {
     canvas.put_spans(x, y, right, &tail_spans, BG_STATUS_BAR);
 }
 
-fn paint_goto_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+fn paint_goto_bar(canvas: &mut Canvas, goto: &GotoPrompt, layout: &Layout) {
     let status = layout.status;
-    let goto = viewer.goto();
     canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
 
     let y = status.y;
@@ -1306,15 +1305,18 @@ fn paint_goto_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
 }
 
 fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
-    if viewer.is_goto_open() {
-        paint_goto_bar(canvas, viewer, layout);
-        return;
+    match viewer.overlay() {
+        Overlay::Goto(goto) => {
+            paint_goto_bar(canvas, goto, layout);
+            return;
+        }
+        Overlay::SearchEdit(edit) => {
+            paint_search_edit_bar(canvas, viewer, edit.input_pos, layout.status);
+            return;
+        }
+        Overlay::None | Overlay::Help => {}
     }
-    if viewer.is_searching() {
-        paint_search_edit_bar(canvas, viewer, layout.status);
-        return;
-    }
-    if viewer.has_active_search() {
+    if viewer.search().active {
         paint_active_search_bar(canvas, viewer, layout.status);
         return;
     }

@@ -21,7 +21,7 @@ The host console that supplies viewport dimensions, receives rendered output, an
 _Avoid_: TTY backend, console driver, IO layer
 
 **Terminal Session**:
-An interactive viewing run that connects a **Terminal** to a **Viewer**, mapping user input into navigation actions and flushing updates until exit.
+An interactive viewing run that connects a **Terminal** to a **Viewer**, delivering user input and resize events and flushing frame updates until exit.
 _Avoid_: event loop, interactive runner
 
 **Viewer**:

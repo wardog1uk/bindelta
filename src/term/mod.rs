@@ -11,7 +11,8 @@ use windows as platform;
 use std::env;
 use std::io::{self, Write as _};
 
-use crate::viewer::{GotoAction, Navigation, SearchAction, Viewer};
+use crate::viewer::{InputOutcome, Viewer};
+pub use crate::viewer::{Key, MouseEvent};
 
 #[cfg(not(windows))]
 const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
@@ -22,40 +23,6 @@ const ANSI_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
 const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m";
 #[cfg(windows)]
 const ANSI_EXIT: &[u8] = b"\x1b[?2026l\x1b[?25h\x1b[?1049l\x1b[0m";
-
-const MOUSE_SCROLL_ROWS: isize = 3;
-
-/// Platform-normalized keystroke emitted by a **Terminal** adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Char(char),
-    Ctrl(char),
-    Enter,
-    Backspace,
-    Delete,
-    Escape,
-    Tab,
-    BackTab,
-    Left,
-    Right,
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-}
-
-/// Platform-normalized mouse action emitted by a **Terminal** adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MouseEvent {
-    /// Primary (left) button press at 0-based viewport cell `(col, row)`.
-    LeftDown { col: usize, row: usize },
-    /// Vertical scroll wheel up at 0-based viewport cell `(col, row)`.
-    ScrollUp { col: usize, row: usize },
-    /// Vertical scroll wheel down at 0-based viewport cell `(col, row)`.
-    ScrollDown { col: usize, row: usize },
-}
 
 /// Normalized input or viewport event delivered across the **Terminal** seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,99 +166,25 @@ pub fn run_session_with<T: Terminal>(terminal: &mut T, viewer: &mut Viewer) -> i
 
         let mut should_exit = false;
         for &event in &events {
-            match event {
-                TerminalEvent::Eof => {
+            let outcome = match event {
+                TerminalEvent::Eof => InputOutcome::Exit,
+                TerminalEvent::Resize(w, h) => {
+                    if viewer.resize(w, h) {
+                        InputOutcome::Redraw
+                    } else {
+                        InputOutcome::Unchanged
+                    }
+                }
+                TerminalEvent::Key(key) => viewer.handle_key(key),
+                TerminalEvent::Mouse(mouse) => viewer.handle_mouse(mouse),
+            };
+            match outcome {
+                InputOutcome::Unchanged => {}
+                InputOutcome::Redraw => dirty = true,
+                InputOutcome::Exit => {
                     should_exit = true;
                     break;
                 }
-                TerminalEvent::Resize(w, h) => {
-                    dirty |= viewer.resize(w, h);
-                }
-                TerminalEvent::Key(key) => {
-                    if viewer.is_help_open() {
-                        match key {
-                            Key::Ctrl('c' | 'C') => {
-                                should_exit = true;
-                                break;
-                            }
-                            Key::Escape | Key::Enter | Key::Char('?' | 'q' | 'Q' | ' ') => {
-                                dirty |= viewer.close_help();
-                            }
-                            _ => {}
-                        }
-                    } else if viewer.is_goto_open() {
-                        match map_goto_key(key) {
-                            Some(GotoKeyCommand::Exit) => {
-                                should_exit = true;
-                                break;
-                            }
-                            Some(GotoKeyCommand::Action(action)) => {
-                                dirty |= viewer.handle_goto(action);
-                            }
-                            None => {}
-                        }
-                    } else if viewer.is_searching() {
-                        match map_search_key(key) {
-                            Some(SearchKeyCommand::Exit) => {
-                                should_exit = true;
-                                break;
-                            }
-                            Some(SearchKeyCommand::Action(action)) => {
-                                dirty |= viewer.handle_search(action);
-                            }
-                            None => {}
-                        }
-                    } else {
-                        match map_key(key) {
-                            Some(SessionCommand::Exit) => {
-                                should_exit = true;
-                                break;
-                            }
-                            Some(SessionCommand::Escape) => {
-                                if viewer.has_active_search() {
-                                    dirty |= viewer.clear_search();
-                                } else {
-                                    should_exit = true;
-                                    break;
-                                }
-                            }
-                            Some(SessionCommand::OpenSearch) => {
-                                dirty |= viewer.open_search();
-                            }
-                            Some(SessionCommand::OpenGoto) => {
-                                dirty |= viewer.open_goto();
-                            }
-                            Some(SessionCommand::SwapSides) => {
-                                dirty |= viewer.swap_sides();
-                            }
-                            Some(SessionCommand::ToggleEndianness) => {
-                                dirty |= viewer.toggle_endianness();
-                            }
-                            Some(SessionCommand::ToggleDiffOnly) => {
-                                dirty |= viewer.toggle_diff_only();
-                            }
-                            Some(SessionCommand::ToggleHelp) => {
-                                dirty |= viewer.toggle_help();
-                            }
-                            Some(SessionCommand::Navigate(nav)) => {
-                                dirty |= viewer.navigate(nav);
-                            }
-                            None => {}
-                        }
-                    }
-                }
-                TerminalEvent::Mouse(mouse) => match mouse {
-                    MouseEvent::LeftDown { col, row } => {
-                        dirty |= viewer.click(col, row);
-                    }
-                    MouseEvent::ScrollUp { .. } if !viewer.is_help_open() => {
-                        dirty |= viewer.navigate(Navigation::ScrollRows(-MOUSE_SCROLL_ROWS));
-                    }
-                    MouseEvent::ScrollDown { .. } if !viewer.is_help_open() => {
-                        dirty |= viewer.navigate(Navigation::ScrollRows(MOUSE_SCROLL_ROWS));
-                    }
-                    MouseEvent::ScrollUp { .. } | MouseEvent::ScrollDown { .. } => {}
-                },
             }
         }
 
@@ -493,102 +386,6 @@ impl<T: Terminal> Drop for ScreenGuard<'_, T> {
     }
 }
 
-enum SessionCommand {
-    Exit,
-    Escape,
-    OpenSearch,
-    OpenGoto,
-    SwapSides,
-    ToggleEndianness,
-    ToggleDiffOnly,
-    ToggleHelp,
-    Navigate(Navigation),
-}
-
-enum SearchKeyCommand {
-    Exit,
-    Action(SearchAction),
-}
-
-enum GotoKeyCommand {
-    Exit,
-    Action(GotoAction),
-}
-
-/// Single cross-platform keymap translating normalized [`Key`]s into session or navigation commands.
-fn map_key(key: Key) -> Option<SessionCommand> {
-    match key {
-        Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') => Some(SessionCommand::Exit),
-        Key::Escape => Some(SessionCommand::Escape),
-        Key::Char('/') | Key::Ctrl('f' | 'F') => Some(SessionCommand::OpenSearch),
-        Key::Char(':') | Key::Ctrl('g' | 'G') => Some(SessionCommand::OpenGoto),
-        Key::Char('s' | 'S') => Some(SessionCommand::SwapSides),
-        Key::Char('e' | 'E') => Some(SessionCommand::ToggleEndianness),
-        Key::Char('d' | 'D') => Some(SessionCommand::ToggleDiffOnly),
-        Key::Char('?') => Some(SessionCommand::ToggleHelp),
-        Key::Left | Key::Char('h' | 'H') => {
-            Some(SessionCommand::Navigate(Navigation::MoveBytes(-1)))
-        }
-        Key::Right | Key::Char('l' | 'L') => {
-            Some(SessionCommand::Navigate(Navigation::MoveBytes(1)))
-        }
-        Key::Up | Key::Char('k' | 'K') => Some(SessionCommand::Navigate(Navigation::MoveRows(-1))),
-        Key::Down | Key::Char('j' | 'J') => Some(SessionCommand::Navigate(Navigation::MoveRows(1))),
-        Key::PageUp | Key::Ctrl('u' | 'U') => Some(SessionCommand::Navigate(Navigation::PageUp)),
-        Key::PageDown | Key::Ctrl('d' | 'D') => {
-            Some(SessionCommand::Navigate(Navigation::PageDown))
-        }
-        Key::Home | Key::Char('g') => Some(SessionCommand::Navigate(Navigation::JumpStart)),
-        Key::End | Key::Char('G') => Some(SessionCommand::Navigate(Navigation::JumpEnd)),
-        Key::Tab | Key::Char('n' | 'N') => Some(SessionCommand::Navigate(Navigation::NextHunk)),
-        Key::BackTab | Key::Char('p' | 'P') => Some(SessionCommand::Navigate(Navigation::PrevHunk)),
-        Key::Char(']') => Some(SessionCommand::Navigate(Navigation::NextMatch)),
-        Key::Char('[') => Some(SessionCommand::Navigate(Navigation::PrevMatch)),
-        _ => None,
-    }
-}
-
-/// Keymap active while the interactive string/hex search prompt is open.
-fn map_search_key(key: Key) -> Option<SearchKeyCommand> {
-    match key {
-        Key::Ctrl('c' | 'C') => Some(SearchKeyCommand::Exit),
-        Key::Escape => Some(SearchKeyCommand::Action(SearchAction::Cancel)),
-        Key::Enter => Some(SearchKeyCommand::Action(SearchAction::Confirm)),
-        Key::Backspace => Some(SearchKeyCommand::Action(SearchAction::Backspace)),
-        Key::Delete => Some(SearchKeyCommand::Action(SearchAction::Delete)),
-        Key::Ctrl('u' | 'U') => Some(SearchKeyCommand::Action(SearchAction::ClearInput)),
-        Key::Ctrl('x' | 'X') => Some(SearchKeyCommand::Action(SearchAction::ToggleMode)),
-        Key::Left => Some(SearchKeyCommand::Action(SearchAction::MoveInputLeft)),
-        Key::Right => Some(SearchKeyCommand::Action(SearchAction::MoveInputRight)),
-        Key::Home => Some(SearchKeyCommand::Action(SearchAction::MoveInputHome)),
-        Key::End => Some(SearchKeyCommand::Action(SearchAction::MoveInputEnd)),
-        Key::Tab => Some(SearchKeyCommand::Action(SearchAction::NextScope)),
-        Key::BackTab => Some(SearchKeyCommand::Action(SearchAction::PrevScope)),
-        Key::Down | Key::Ctrl('n' | 'N') => Some(SearchKeyCommand::Action(SearchAction::NextMatch)),
-        Key::Up | Key::Ctrl('p' | 'P') => Some(SearchKeyCommand::Action(SearchAction::PrevMatch)),
-        Key::Char(ch) => Some(SearchKeyCommand::Action(SearchAction::InsertChar(ch))),
-        _ => None,
-    }
-}
-
-/// Keymap active while the interactive go-to-offset prompt is open.
-fn map_goto_key(key: Key) -> Option<GotoKeyCommand> {
-    match key {
-        Key::Ctrl('c' | 'C') => Some(GotoKeyCommand::Exit),
-        Key::Escape => Some(GotoKeyCommand::Action(GotoAction::Cancel)),
-        Key::Enter => Some(GotoKeyCommand::Action(GotoAction::Confirm)),
-        Key::Backspace => Some(GotoKeyCommand::Action(GotoAction::Backspace)),
-        Key::Delete => Some(GotoKeyCommand::Action(GotoAction::Delete)),
-        Key::Ctrl('u' | 'U') => Some(GotoKeyCommand::Action(GotoAction::ClearInput)),
-        Key::Left => Some(GotoKeyCommand::Action(GotoAction::MoveInputLeft)),
-        Key::Right => Some(GotoKeyCommand::Action(GotoAction::MoveInputRight)),
-        Key::Home => Some(GotoKeyCommand::Action(GotoAction::MoveInputHome)),
-        Key::End => Some(GotoKeyCommand::Action(GotoAction::MoveInputEnd)),
-        Key::Char(ch) => Some(GotoKeyCommand::Action(GotoAction::InsertChar(ch))),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -722,29 +519,16 @@ mod tests {
     }
 
     #[test]
-    fn session_handles_navigation_keybindings_and_emits_partial_row_redraws() {
+    fn session_delivers_keys_and_emits_partial_row_redraws() {
         let mut viewer = sample_viewer();
         let (w, h) = (120, 32);
         let mut fake = FakeTerminal::new(
             (w, h),
             [
-                vec![TerminalEvent::Key(Key::Right)],     // 4 -> 5
-                vec![TerminalEvent::Key(Key::Char('l'))], // 5 -> 6
-                vec![TerminalEvent::Key(Key::Left)],      // 6 -> 5
-                vec![TerminalEvent::Key(Key::Char('h'))], // 5 -> 4
-                vec![TerminalEvent::Key(Key::Down)],      // +1 row
-                vec![TerminalEvent::Key(Key::Up)],        // -1 row (back to 4)
-                vec![TerminalEvent::Key(Key::Tab)],       // hunk #2 @ 64
-                vec![TerminalEvent::Key(Key::Char('n'))], // hunk #3 @ 256
-                vec![TerminalEvent::Key(Key::BackTab)],   // hunk #2 @ 64
-                vec![TerminalEvent::Key(Key::Char('p'))], // hunk #1 @ 4
-                vec![TerminalEvent::Key(Key::Ctrl('d'))], // page down
-                vec![TerminalEvent::Key(Key::Ctrl('u'))], // page up (clamped to 0)
-                vec![TerminalEvent::Key(Key::End)],       // 511
-                vec![TerminalEvent::Key(Key::Char('g'))], // 0
-                vec![TerminalEvent::Key(Key::Char('G'))], // 511
-                vec![TerminalEvent::Key(Key::Home)],      // 0
-                vec![TerminalEvent::Key(Key::Ctrl('c'))], // quit
+                vec![TerminalEvent::Key(Key::Right)], // 4 -> 5
+                vec![TerminalEvent::Key(Key::Tab)],   // hunk #2 @ 64
+                vec![TerminalEvent::Key(Key::Home)],  // 0
+                vec![TerminalEvent::Key(Key::Ctrl('c'))],
             ],
         );
 
@@ -1033,160 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn session_supports_interactive_string_search_scope_switching_and_escape_handling() {
-        let mut left = vec![0x20u8; 256];
-        let mut right = left.clone();
-        left[16..21].copy_from_slice(b"query");
-        right[80..85].copy_from_slice(b"query");
-        left[160..165].copy_from_slice(b"query");
-        right[160..165].copy_from_slice(b"query");
-
-        let report = DiffReport::compute(
-            FileData::from_bytes("left.bin", left),
-            FileData::from_bytes("right.bin", right),
-        );
-        let mut viewer = Viewer::new(report, 120, 24);
-        assert_eq!(viewer.cursor(), 16); // first hunk
-
-        // Move away to offset 0 first, then search "query" (note 'q' must type, not quit!).
-        let mut fake = FakeTerminal::new(
-            (120, 24),
-            [
-                vec![TerminalEvent::Key(Key::Home)], // cursor -> 0
-                vec![
-                    TerminalEvent::Key(Key::Char('/')),
-                    TerminalEvent::Key(Key::Char('q')),
-                    TerminalEvent::Key(Key::Char('u')),
-                    TerminalEvent::Key(Key::Char('e')),
-                    TerminalEvent::Key(Key::Char('r')),
-                    TerminalEvent::Key(Key::Char('y')),
-                ], // live jumps to 16 (Left)
-                vec![TerminalEvent::Key(Key::Down)], // next match -> 80 (Right)
-                vec![TerminalEvent::Key(Key::Enter)], // confirm search at 80
-                vec![TerminalEvent::Key(Key::Char(']'))], // next match -> 160 (L+R)
-                vec![TerminalEvent::Key(Key::Char('['))], // prev match -> 80 (R)
-                vec![TerminalEvent::Key(Key::Escape)], // clears active search (does NOT quit!)
-                // Open search via Ctrl+F, toggle to RIGHT scope with Tab twice, verify jump to 80, then cancel.
-                vec![
-                    TerminalEvent::Key(Key::Ctrl('f')),
-                    TerminalEvent::Key(Key::Tab), // LEFT
-                    TerminalEvent::Key(Key::Tab), // RIGHT
-                    TerminalEvent::Key(Key::Char('q')),
-                    TerminalEvent::Key(Key::Char('u')),
-                    TerminalEvent::Key(Key::Char('e')),
-                    TerminalEvent::Key(Key::Char('r')),
-                    TerminalEvent::Key(Key::Char('y')),
-                ],
-                vec![TerminalEvent::Key(Key::Escape)], // cancels search, restores cursor to 80
-                vec![TerminalEvent::Key(Key::Escape)], // no active search -> quits cleanly
-            ],
-        );
-
-        run_session_with(&mut fake, &mut viewer).unwrap();
-
-        assert!(!viewer.is_searching());
-        assert!(!viewer.has_active_search());
-        assert_eq!(viewer.cursor(), 80);
-        // Searching rendered the FIND bar and match counters.
-        assert!(fake.writes.iter().any(|w| w.contains("FIND")));
-        assert!(fake.writes.iter().any(|w| w.contains("2/3 (R)")));
-        assert!(fake.writes.iter().any(|w| w.contains("[RIGHT]")));
-        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
-
-        // Ctrl+C exits immediately even while search prompt is open.
-        let mut fake_ctrl_c = FakeTerminal::new(
-            (120, 24),
-            [vec![
-                TerminalEvent::Key(Key::Char('/')),
-                TerminalEvent::Key(Key::Char('a')),
-                TerminalEvent::Key(Key::Ctrl('c')),
-            ]],
-        );
-        run_session_with(&mut fake_ctrl_c, &mut viewer).unwrap();
-        assert_eq!(fake_ctrl_c.writes.last().unwrap().as_bytes(), ANSI_EXIT);
-    }
-
-    #[test]
-    fn session_swaps_files_via_key_and_gutter_click_without_triggering_while_searching() {
-        let left = b"alpha_only_text\x00".to_vec();
-        let right = b"beta_text_here!!\xAA\xBB".to_vec();
-        let report = DiffReport::compute(
-            FileData::from_bytes("left.bin", left),
-            FileData::from_bytes("right.bin", right),
-        );
-        let mut viewer = Viewer::new(report, 120, 24);
-
-        // Locate the rendered `⇄` cell on the initial frame.
-        let initial = viewer.render_frame();
-        let (swap_col, swap_row) = initial
-            .split('\n')
-            .enumerate()
-            .find_map(|(row, line)| {
-                let mut plain = String::new();
-                let mut chars = line.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\x1b' && chars.peek() == Some(&'[') {
-                        chars.next();
-                        for esc in chars.by_ref() {
-                            if ('@'..='~').contains(&esc) {
-                                break;
-                            }
-                        }
-                    } else {
-                        plain.push(c);
-                    }
-                }
-                let idx = plain.find('⇄')?;
-                Some((plain[..idx].chars().count(), row))
-            })
-            .expect("swap glyph in initial frame");
-
-        let mut fake = FakeTerminal::new(
-            (120, 24),
-            [
-                // Press 's' -> swaps left.bin and right.bin with a partial redraw.
-                vec![TerminalEvent::Key(Key::Char('s'))],
-                // Press 'S' -> swaps back to original order.
-                vec![TerminalEvent::Key(Key::Char('S'))],
-                // Click `⇄` -> swaps again so right.bin is on the LEFT.
-                vec![TerminalEvent::Mouse(MouseEvent::LeftDown {
-                    col: swap_col,
-                    row: swap_row,
-                })],
-                // Open search and type 's': must insert 's' rather than swapping sides.
-                vec![
-                    TerminalEvent::Key(Key::Char('/')),
-                    TerminalEvent::Key(Key::Char('s')),
-                    TerminalEvent::Key(Key::Escape),
-                ],
-                vec![TerminalEvent::Key(Key::Char('q'))],
-            ],
-        );
-
-        run_session_with(&mut fake, &mut viewer).unwrap();
-
-        // Write 2 is the first 's' swap: partial redraw (no clear), flipped pane headers & delta.
-        assert!(!fake.writes[2].contains("\x1b[2J"));
-        assert!(fake.writes[2].contains("LEFT · right.bin"));
-        assert!(fake.writes[2].contains("RIGHT · left.bin"));
-        assert!(fake.writes[2].contains("-2 B"));
-
-        // Write 3 is 'S' swapping back.
-        assert!(fake.writes[3].contains("LEFT · left.bin"));
-        assert!(fake.writes[3].contains("+2 B"));
-
-        // Write 4 is clicking `⇄` swapping again.
-        assert!(fake.writes[4].contains("LEFT · right.bin"));
-        assert!(fake.writes[4].contains("-2 B"));
-
-        // Final frame after searching 's' and cancelling still has right.bin on the LEFT.
-        let final_frame = viewer.render_frame();
-        assert!(final_frame.contains("LEFT · right.bin"));
-        assert!(final_frame.contains("RIGHT · left.bin"));
-        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
-    }
-
-    #[test]
     fn push_usize_matches_display_across_edge_values() {
         let values = [
             0,
@@ -1377,82 +1007,5 @@ mod tests {
             "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;1Hrow0\x1b[2;1Hrow1\x1b[?2026l"
         );
         assert_eq!(fake.writes[4].as_bytes(), ANSI_EXIT);
-    }
-
-    #[test]
-    fn session_handles_goto_hex_search_diff_only_endianness_and_help_modal() {
-        let mut left = vec![0x00u8; 256];
-        let mut right = left.clone();
-        left[16..20].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-        right[16..20].copy_from_slice(&[0xDE, 0x11, 0xBE, 0xEF]);
-        right[200] = 0x77;
-
-        let report = DiffReport::compute(
-            FileData::from_bytes("a.bin", left),
-            FileData::from_bytes("b.bin", right),
-        );
-        let mut viewer = Viewer::new(report, 120, 24);
-        assert_eq!(viewer.cursor(), 17); // first differing byte
-
-        let mut fake = FakeTerminal::new(
-            (120, 24),
-            [
-                // Open help with '?', ignore scroll behind modal, close with Esc.
-                vec![TerminalEvent::Key(Key::Char('?'))],
-                vec![TerminalEvent::Mouse(MouseEvent::ScrollDown {
-                    col: 10,
-                    row: 10,
-                })],
-                vec![TerminalEvent::Key(Key::Escape)],
-                // Toggle endianness with 'e' -> BE.
-                vec![TerminalEvent::Key(Key::Char('e'))],
-                // Toggle diff-only with 'd' -> shows fold dividers.
-                vec![TerminalEvent::Key(Key::Char('d'))],
-                // Open go-to-offset with ':', type "=200", confirm -> jumps to 200.
-                vec![
-                    TerminalEvent::Key(Key::Char(':')),
-                    TerminalEvent::Key(Key::Char('=')),
-                    TerminalEvent::Key(Key::Char('2')),
-                    TerminalEvent::Key(Key::Char('0')),
-                    TerminalEvent::Key(Key::Char('0')),
-                    TerminalEvent::Key(Key::Enter),
-                ],
-                // Open search with '/', switch to HEX with Ctrl+X, search "DE ?? BE EF", confirm.
-                vec![
-                    TerminalEvent::Key(Key::Char('/')),
-                    TerminalEvent::Key(Key::Ctrl('x')),
-                    TerminalEvent::Key(Key::Char('D')),
-                    TerminalEvent::Key(Key::Char('E')),
-                    TerminalEvent::Key(Key::Char(' ')),
-                    TerminalEvent::Key(Key::Char('?')),
-                    TerminalEvent::Key(Key::Char('?')),
-                    TerminalEvent::Key(Key::Char(' ')),
-                    TerminalEvent::Key(Key::Char('B')),
-                    TerminalEvent::Key(Key::Char('E')),
-                    TerminalEvent::Key(Key::Char(' ')),
-                    TerminalEvent::Key(Key::Char('E')),
-                    TerminalEvent::Key(Key::Char('F')),
-                    TerminalEvent::Key(Key::Enter),
-                ],
-                vec![TerminalEvent::Key(Key::Char('q'))],
-            ],
-        );
-
-        run_session_with(&mut fake, &mut viewer).unwrap();
-
-        assert!(!viewer.is_help_open());
-        assert!(!viewer.is_goto_open());
-        assert_eq!(viewer.cursor(), 16);
-        assert!(
-            fake.writes
-                .iter()
-                .any(|w| w.contains("KEYBINDINGS & LEGEND"))
-        );
-        assert!(fake.writes.iter().any(|w| w.contains("[BE]")));
-        assert!(fake.writes.iter().any(|w| w.contains("[DIFF ONLY]")));
-        assert!(fake.writes.iter().any(|w| w.contains("unchanged row")));
-        assert!(fake.writes.iter().any(|w| w.contains("[HEX]")));
-        assert!(fake.writes.iter().any(|w| w.contains("1/1 (L+R)")));
-        assert_eq!(fake.writes.last().unwrap().as_bytes(), ANSI_EXIT);
     }
 }

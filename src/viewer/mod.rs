@@ -6,9 +6,64 @@ use crate::diff::{DiffReport, SearchMatch, SearchScope, parse_hex_pattern};
 
 use self::layout::{Layout, search_mode_pill_x, search_scope_pill_x};
 
-/// Pure diff-viewing navigation commands handled by a [`Viewer`].
+const MOUSE_SCROLL_ROWS: isize = 3;
+
+/// Platform-normalized keystroke delivered across the **Viewer** input seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Navigation {
+pub enum Key {
+    Char(char),
+    Ctrl(char),
+    Enter,
+    Backspace,
+    Delete,
+    Escape,
+    Tab,
+    BackTab,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// Platform-normalized mouse action delivered across the **Viewer** input seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEvent {
+    /// Primary (left) button press at 0-based viewport cell `(col, row)`.
+    LeftDown { col: usize, row: usize },
+    /// Vertical scroll wheel up at 0-based viewport cell `(col, row)`.
+    ScrollUp { col: usize, row: usize },
+    /// Vertical scroll wheel down at 0-based viewport cell `(col, row)`.
+    ScrollDown { col: usize, row: usize },
+}
+
+/// Outcome of delivering a normalized input event to a [`Viewer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputOutcome {
+    /// Input had no effect on viewer state.
+    Unchanged,
+    /// Viewer state changed and requires a redraw.
+    Redraw,
+    /// User requested exiting the interactive session.
+    Exit,
+}
+
+impl InputOutcome {
+    const fn from_changed(changed: bool) -> Self {
+        if changed {
+            Self::Redraw
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
+/// Internal diff-viewing navigation commands handled by a [`Viewer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Navigation {
     MoveBytes(isize),
     MoveRows(isize),
     ScrollRows(isize),
@@ -22,29 +77,9 @@ pub enum Navigation {
     PrevMatch,
 }
 
-/// Pure search-bar editing and match-navigation actions handled by a [`Viewer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchAction {
-    InsertChar(char),
-    Backspace,
-    Delete,
-    ClearInput,
-    MoveInputLeft,
-    MoveInputRight,
-    MoveInputHome,
-    MoveInputEnd,
-    NextScope,
-    PrevScope,
-    ToggleMode,
-    NextMatch,
-    PrevMatch,
-    Confirm,
-    Cancel,
-}
-
 /// Interpretation of the interactive search query (`STR` UTF-8 text or `HEX` byte pattern).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SearchMode {
+pub(super) enum SearchMode {
     #[default]
     String,
     Hex,
@@ -52,7 +87,7 @@ pub enum SearchMode {
 
 impl SearchMode {
     /// Toggle between UTF-8 string search and wildcard hex byte search.
-    pub const fn toggle(self) -> Self {
+    const fn toggle(self) -> Self {
         match self {
             Self::String => Self::Hex,
             Self::Hex => Self::String,
@@ -60,7 +95,7 @@ impl SearchMode {
     }
 
     /// Short display label for the search bar mode pill (`"STR"` / `"HEX"`).
-    pub const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::String => "STR",
             Self::Hex => "HEX",
@@ -77,24 +112,9 @@ pub(super) enum DisplayRow {
     Fold { skipped_rows: usize },
 }
 
-/// Pure go-to-offset prompt editing actions handled by a [`Viewer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GotoAction {
-    InsertChar(char),
-    Backspace,
-    Delete,
-    ClearInput,
-    MoveInputLeft,
-    MoveInputRight,
-    MoveInputHome,
-    MoveInputEnd,
-    Confirm,
-    Cancel,
-}
-
 /// Byte order used for multi-byte integer decoding in the Cursor Inspector.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Endianness {
+pub(super) enum Endianness {
     #[default]
     Little,
     Big,
@@ -102,19 +122,10 @@ pub enum Endianness {
 
 impl Endianness {
     /// Flip between little-endian and big-endian decoding.
-    pub const fn toggle(self) -> Self {
+    const fn toggle(self) -> Self {
         match self {
             Self::Little => Self::Big,
             Self::Big => Self::Little,
-        }
-    }
-
-    /// Uppercase badge label (`"LE"` / `"BE"`).
-    #[allow(dead_code)]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Little => "LE",
-            Self::Big => "BE",
         }
     }
 
@@ -127,7 +138,7 @@ impl Endianness {
     }
 
     /// Lowercase inspector suffix (`"le"` / `"be"`).
-    pub const fn suffix(self) -> &'static str {
+    pub(super) const fn suffix(self) -> &'static str {
         match self {
             Self::Little => "le",
             Self::Big => "be",
@@ -137,7 +148,7 @@ impl Endianness {
 
 /// Parsed target from an interactive go-to-offset expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GotoTarget {
+enum GotoTarget {
     /// Clamped 0-based byte offset.
     Offset(usize),
     /// 1-based hunk number (`1..=hunk_count`).
@@ -151,7 +162,7 @@ pub enum GotoTarget {
 /// - 1-based hunk number with `h`/`H` prefix (`h3`, `H3`)
 ///
 /// Offset targets are clamped to `max_len.saturating_sub(1)`.
-pub fn parse_goto_target(
+fn parse_goto_target(
     input: &str,
     max_len: usize,
     hunk_count: usize,
@@ -227,21 +238,53 @@ pub fn parse_goto_target(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewOrigin {
+    cursor: usize,
+    scroll_row: usize,
+    diff_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct GotoPreview {
     pub offset: usize,
     pub hunk: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct GotoState {
-    pub open: bool,
+#[derive(Debug, Clone)]
+pub(super) struct GotoPrompt {
     pub input: String,
     pub input_pos: usize,
     pub preview: Option<GotoPreview>,
     pub error: Option<&'static str>,
-    origin_cursor: usize,
-    origin_scroll: usize,
-    origin_diff_only: bool,
+    origin: ViewOrigin,
+}
+
+impl GotoPrompt {
+    fn new(origin: ViewOrigin) -> Self {
+        Self {
+            input: String::new(),
+            input_pos: 0,
+            preview: None,
+            error: None,
+            origin,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SearchEditPrompt {
+    pub input_pos: usize,
+    origin: ViewOrigin,
+}
+
+/// Mutually exclusive transient overlay state inside [`Viewer`].
+#[derive(Debug, Clone, Default)]
+pub(super) enum Overlay {
+    #[default]
+    None,
+    Help,
+    Goto(GotoPrompt),
+    SearchEdit(SearchEditPrompt),
 }
 
 /// Search match highlight level for a rendered byte cell.
@@ -254,18 +297,13 @@ pub(super) enum MatchHighlight {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchState {
-    pub editing: bool,
     pub active: bool,
     pub query: String,
-    pub input_pos: usize,
     pub scope: SearchScope,
     pub mode: SearchMode,
     pub match_len: usize,
     pub invalid_hex: bool,
     pub matches: Vec<SearchMatch>,
-    origin_cursor: usize,
-    origin_scroll: usize,
-    origin_diff_only: bool,
 }
 
 impl SearchState {
@@ -347,8 +385,8 @@ impl SearchState {
 }
 
 /// Diff presentation state for a pair of binary files, owning cursor position,
-/// clamped scroll offset, search/goto/help overlays, diff-only folding, endianness,
-/// and viewport dimensions.
+/// clamped scroll offset, modal overlays, search state, diff-only folding,
+/// endianness, and viewport dimensions.
 #[derive(Debug, Clone)]
 pub struct Viewer {
     diff: DiffReport,
@@ -356,10 +394,9 @@ pub struct Viewer {
     scroll_row: usize,
     width: usize,
     height: usize,
+    overlay: Overlay,
     search: SearchState,
-    goto: GotoState,
     endianness: Endianness,
-    help_open: bool,
     diff_only: bool,
     diff_display_stride: usize,
     diff_display_rows: Vec<DisplayRow>,
@@ -376,10 +413,9 @@ impl Viewer {
             scroll_row: 0,
             width,
             height,
+            overlay: Overlay::None,
             search: SearchState::default(),
-            goto: GotoState::default(),
             endianness: Endianness::default(),
-            help_open: false,
             diff_only: false,
             diff_display_stride: 0,
             diff_display_rows: Vec::new(),
@@ -398,355 +434,40 @@ impl Viewer {
         (self.width, self.height)
     }
 
-    /// Whether the interactive string search prompt is currently open for input.
-    pub fn is_searching(&self) -> bool {
-        self.search.editing
-    }
-
-    /// Whether a search (editing or committed) is currently active.
-    pub fn has_active_search(&self) -> bool {
-        self.search.active
-    }
-
-    /// Whether the interactive go-to-offset prompt is currently open.
-    pub fn is_goto_open(&self) -> bool {
-        self.goto.open
-    }
-
-    /// Current byte order used for multi-byte integer decoding in the Cursor Inspector.
-    pub fn endianness(&self) -> Endianness {
-        self.endianness
-    }
-
-    /// Toggle multi-byte integer decoding between little-endian (`LE`) and big-endian (`BE`).
-    pub fn toggle_endianness(&mut self) -> bool {
-        self.endianness = self.endianness.toggle();
-        true
-    }
-
-    /// Whether the interactive help & color legend modal is currently open.
-    pub fn is_help_open(&self) -> bool {
-        self.help_open
-    }
-
-    /// Toggle the interactive help & color legend modal.
-    pub fn toggle_help(&mut self) -> bool {
-        self.help_open = !self.help_open;
-        true
-    }
-
-    /// Close the interactive help & color legend modal if open.
-    pub fn close_help(&mut self) -> bool {
-        if !self.help_open {
-            return false;
-        }
-        self.help_open = false;
-        true
-    }
-
-    /// Whether diff-only folded view is currently active.
-    pub fn is_diff_only(&self) -> bool {
-        self.diff_only
-    }
-
-    /// Toggle diff-only folded view, showing only rows containing differences with
-    /// collapsed fold indicators for unchanged regions.
-    pub fn toggle_diff_only(&mut self) -> bool {
-        self.diff_only = !self.diff_only;
-        if self.diff_only {
-            self.rebuild_diff_display_rows();
-            self.snap_cursor_to_diff_row();
-            self.scroll_row = 0;
-        }
-        self.clamp_scroll();
-        true
-    }
-
-    /// Open the interactive go-to-offset prompt, saving the current cursor and scroll
-    /// position so invalid input or cancelling can restore them.
-    pub fn open_goto(&mut self) -> bool {
-        if self.goto.open {
-            return false;
-        }
-        self.help_open = false;
-        self.search.editing = false;
-        self.goto.open = true;
-        self.goto.input.clear();
-        self.goto.input_pos = 0;
-        self.goto.preview = None;
-        self.goto.error = None;
-        self.goto.origin_cursor = self.cursor;
-        self.goto.origin_scroll = self.scroll_row;
-        self.goto.origin_diff_only = self.diff_only;
-        true
-    }
-
-    /// Apply a pure [`GotoAction`] while the go-to-offset prompt is open.
-    ///
-    /// Returns `true` when prompt state, cursor, or scroll changed.
-    pub fn handle_goto(&mut self, action: GotoAction) -> bool {
-        if !self.goto.open {
-            return false;
-        }
-
-        match action {
-            GotoAction::InsertChar(ch) => {
-                if ch.is_control() {
-                    return false;
-                }
-                self.goto.input.insert(self.goto.input_pos, ch);
-                self.goto.input_pos += ch.len_utf8();
-                self.refresh_goto_preview();
-                true
-            }
-            GotoAction::Backspace => {
-                if self.goto.input_pos == 0 {
-                    return false;
-                }
-                let prev = prev_char_boundary(&self.goto.input, self.goto.input_pos);
-                self.goto.input.remove(prev);
-                self.goto.input_pos = prev;
-                self.refresh_goto_preview();
-                true
-            }
-            GotoAction::Delete => {
-                if self.goto.input_pos >= self.goto.input.len() {
-                    return false;
-                }
-                self.goto.input.remove(self.goto.input_pos);
-                self.refresh_goto_preview();
-                true
-            }
-            GotoAction::ClearInput => {
-                if self.goto.input.is_empty() {
-                    return false;
-                }
-                self.goto.input.clear();
-                self.goto.input_pos = 0;
-                self.refresh_goto_preview();
-                true
-            }
-            GotoAction::MoveInputLeft => {
-                if self.goto.input_pos == 0 {
-                    return false;
-                }
-                self.goto.input_pos = prev_char_boundary(&self.goto.input, self.goto.input_pos);
-                true
-            }
-            GotoAction::MoveInputRight => {
-                if self.goto.input_pos >= self.goto.input.len() {
-                    return false;
-                }
-                self.goto.input_pos = next_char_boundary(&self.goto.input, self.goto.input_pos);
-                true
-            }
-            GotoAction::MoveInputHome => {
-                if self.goto.input_pos == 0 {
-                    return false;
-                }
-                self.goto.input_pos = 0;
-                true
-            }
-            GotoAction::MoveInputEnd => {
-                let len = self.goto.input.len();
-                if self.goto.input_pos == len {
-                    return false;
-                }
-                self.goto.input_pos = len;
-                true
-            }
-            GotoAction::Confirm => {
-                if self.goto.preview.is_none() {
-                    self.restore_goto_origin();
-                }
-                self.goto.open = false;
-                self.goto.input.clear();
-                self.goto.input_pos = 0;
-                self.goto.preview = None;
-                self.goto.error = None;
-                true
-            }
-            GotoAction::Cancel => {
-                self.goto.open = false;
-                self.goto.input.clear();
-                self.goto.input_pos = 0;
-                self.goto.preview = None;
-                self.goto.error = None;
-                self.restore_goto_origin();
-                true
-            }
+    /// Deliver a normalized keyboard event to the viewer, applying modal precedence
+    /// (Help -> Go-to-Offset -> Search edit -> Normal mode) and returning whether
+    /// the frame is unchanged, needs a redraw, or the session should exit.
+    pub fn handle_key(&mut self, key: Key) -> InputOutcome {
+        match self.overlay {
+            Overlay::Help => self.handle_help_key(key),
+            Overlay::Goto(_) => self.handle_goto_key(key),
+            Overlay::SearchEdit(_) => self.handle_search_key(key),
+            Overlay::None => self.handle_normal_key(key),
         }
     }
 
-    /// Open the interactive string search bar, saving the current cursor and scroll
-    /// position so cancelling can restore them.
-    pub fn open_search(&mut self) -> bool {
-        if self.search.editing {
-            return false;
-        }
-        self.help_open = false;
-        if self.goto.open {
-            self.goto.open = false;
-            self.goto.input.clear();
-            self.goto.input_pos = 0;
-            self.goto.preview = None;
-            self.goto.error = None;
-            self.restore_goto_origin();
-        }
-        self.search.editing = true;
-        self.search.active = true;
-        self.search.query.clear();
-        self.search.input_pos = 0;
-        self.search.match_len = 0;
-        self.search.invalid_hex = false;
-        self.search.matches.clear();
-        self.search.origin_cursor = self.cursor;
-        self.search.origin_scroll = self.scroll_row;
-        self.search.origin_diff_only = self.diff_only;
-        true
-    }
-
-    /// Clear any active search query and match highlights.
-    pub fn clear_search(&mut self) -> bool {
-        if !self.search.active && !self.search.editing {
-            return false;
-        }
-        self.search.editing = false;
-        self.search.active = false;
-        self.search.query.clear();
-        self.search.input_pos = 0;
-        self.search.match_len = 0;
-        self.search.invalid_hex = false;
-        self.search.matches.clear();
-        true
-    }
-
-    /// Swap the left and right files, updating any active search's scope and match
-    /// sides so highlights follow the swapped files while preserving cursor and scroll.
-    pub fn swap_sides(&mut self) -> bool {
-        self.diff.swap_sides();
-        if self.search.active {
-            self.search.scope = self.search.scope.swap();
-            for m in &mut self.search.matches {
-                m.side = m.side.swap();
-            }
-        }
-        true
-    }
-
-    /// Apply a pure [`SearchAction`] while the search bar is open.
-    ///
-    /// Returns `true` when search state, cursor, or scroll changed.
-    pub fn handle_search(&mut self, action: SearchAction) -> bool {
-        if !self.search.editing {
-            return false;
-        }
-
-        match action {
-            SearchAction::InsertChar(ch) => {
-                if ch.is_control() {
-                    return false;
+    /// Deliver a normalized mouse event to the viewer, handling help dismissal,
+    /// scroll-wheel suppression while Help is open, and viewport hit-testing.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> InputOutcome {
+        match mouse {
+            MouseEvent::LeftDown { col, row } => InputOutcome::from_changed(self.click(col, row)),
+            MouseEvent::ScrollUp { .. } => {
+                if matches!(self.overlay, Overlay::Help) {
+                    InputOutcome::Unchanged
+                } else {
+                    InputOutcome::from_changed(
+                        self.navigate(Navigation::ScrollRows(-MOUSE_SCROLL_ROWS)),
+                    )
                 }
-                self.search.query.insert(self.search.input_pos, ch);
-                self.search.input_pos += ch.len_utf8();
-                self.refresh_search_matches(true);
-                true
             }
-            SearchAction::Backspace => {
-                if self.search.input_pos == 0 {
-                    return false;
+            MouseEvent::ScrollDown { .. } => {
+                if matches!(self.overlay, Overlay::Help) {
+                    InputOutcome::Unchanged
+                } else {
+                    InputOutcome::from_changed(
+                        self.navigate(Navigation::ScrollRows(MOUSE_SCROLL_ROWS)),
+                    )
                 }
-                let prev = prev_char_boundary(&self.search.query, self.search.input_pos);
-                self.search.query.remove(prev);
-                self.search.input_pos = prev;
-                self.refresh_search_matches(true);
-                true
-            }
-            SearchAction::Delete => {
-                if self.search.input_pos >= self.search.query.len() {
-                    return false;
-                }
-                self.search.query.remove(self.search.input_pos);
-                self.refresh_search_matches(true);
-                true
-            }
-            SearchAction::ClearInput => {
-                if self.search.query.is_empty() {
-                    return false;
-                }
-                self.search.query.clear();
-                self.search.input_pos = 0;
-                self.refresh_search_matches(true);
-                true
-            }
-            SearchAction::MoveInputLeft => {
-                if self.search.input_pos == 0 {
-                    return false;
-                }
-                self.search.input_pos =
-                    prev_char_boundary(&self.search.query, self.search.input_pos);
-                true
-            }
-            SearchAction::MoveInputRight => {
-                if self.search.input_pos >= self.search.query.len() {
-                    return false;
-                }
-                self.search.input_pos =
-                    next_char_boundary(&self.search.query, self.search.input_pos);
-                true
-            }
-            SearchAction::MoveInputHome => {
-                if self.search.input_pos == 0 {
-                    return false;
-                }
-                self.search.input_pos = 0;
-                true
-            }
-            SearchAction::MoveInputEnd => {
-                let len = self.search.query.len();
-                if self.search.input_pos == len {
-                    return false;
-                }
-                self.search.input_pos = len;
-                true
-            }
-            SearchAction::NextScope => {
-                self.search.scope = self.search.scope.next();
-                self.refresh_search_matches(true);
-                true
-            }
-            SearchAction::PrevScope => {
-                self.search.scope = self.search.scope.prev();
-                self.refresh_search_matches(true);
-                true
-            }
-            SearchAction::ToggleMode => {
-                self.search.mode = self.search.mode.toggle();
-                self.refresh_search_matches(true);
-                true
-            }
-            SearchAction::NextMatch => self.navigate(Navigation::NextMatch),
-            SearchAction::PrevMatch => self.navigate(Navigation::PrevMatch),
-            SearchAction::Confirm => {
-                self.search.editing = false;
-                if self.search.query.is_empty() {
-                    self.search.active = false;
-                    self.search.match_len = 0;
-                    self.search.invalid_hex = false;
-                    self.search.matches.clear();
-                }
-                true
-            }
-            SearchAction::Cancel => {
-                self.search.editing = false;
-                self.search.active = false;
-                self.search.query.clear();
-                self.search.input_pos = 0;
-                self.search.match_len = 0;
-                self.search.invalid_hex = false;
-                self.search.matches.clear();
-                self.restore_search_origin();
-                true
             }
         }
     }
@@ -769,10 +490,403 @@ impl Viewer {
         true
     }
 
-    /// Apply a pure [`Navigation`] command and re-clamp scroll.
+    /// Render a complete static ANSI frame for the current state and viewport.
     ///
-    /// Returns `true` when cursor or scroll position changed.
-    pub fn navigate(&mut self, command: Navigation) -> bool {
+    /// Side-effect-free: never mutates scroll or carries interactive diff state.
+    pub fn render_frame(&self) -> String {
+        render::render_frame(self)
+    }
+
+    pub(super) fn endianness(&self) -> Endianness {
+        self.endianness
+    }
+
+    pub(super) fn is_diff_only(&self) -> bool {
+        self.diff_only
+    }
+
+    pub(super) fn overlay(&self) -> &Overlay {
+        &self.overlay
+    }
+
+    fn current_origin(&self) -> ViewOrigin {
+        ViewOrigin {
+            cursor: self.cursor,
+            scroll_row: self.scroll_row,
+            diff_only: self.diff_only,
+        }
+    }
+
+    fn restore_origin(&mut self, origin: ViewOrigin) {
+        self.diff_only = origin.diff_only;
+        if self.diff_only {
+            self.rebuild_diff_display_rows();
+        }
+        self.cursor = origin.cursor.min(self.diff.max_len().saturating_sub(1));
+        self.scroll_row = origin.scroll_row;
+        self.clamp_scroll();
+    }
+
+    fn reset_search_results(&mut self) {
+        self.search.active = false;
+        self.search.query.clear();
+        self.search.match_len = 0;
+        self.search.invalid_hex = false;
+        self.search.matches.clear();
+    }
+
+    /// Cleanly dismiss any open transient overlay, restoring saved cursor, scroll,
+    /// and diff-only origin when cancelling an uncommitted prompt.
+    fn dismiss_overlay(&mut self) {
+        match std::mem::take(&mut self.overlay) {
+            Overlay::None | Overlay::Help => {}
+            Overlay::Goto(prompt) => {
+                self.restore_origin(prompt.origin);
+            }
+            Overlay::SearchEdit(prompt) => {
+                self.reset_search_results();
+                self.restore_origin(prompt.origin);
+            }
+        }
+    }
+
+    fn toggle_endianness(&mut self) -> bool {
+        self.endianness = self.endianness.toggle();
+        true
+    }
+
+    fn open_help(&mut self) -> bool {
+        if matches!(self.overlay, Overlay::Help) {
+            return false;
+        }
+        self.dismiss_overlay();
+        self.overlay = Overlay::Help;
+        true
+    }
+
+    fn toggle_diff_only(&mut self) -> bool {
+        self.diff_only = !self.diff_only;
+        if self.diff_only {
+            self.rebuild_diff_display_rows();
+            self.snap_cursor_to_diff_row();
+            self.scroll_row = 0;
+        }
+        self.clamp_scroll();
+        true
+    }
+
+    fn open_goto(&mut self) -> bool {
+        if matches!(self.overlay, Overlay::Goto(_)) {
+            return false;
+        }
+        self.dismiss_overlay();
+        self.overlay = Overlay::Goto(GotoPrompt::new(self.current_origin()));
+        true
+    }
+
+    fn open_search(&mut self) -> bool {
+        if matches!(self.overlay, Overlay::SearchEdit(_)) {
+            return false;
+        }
+        self.dismiss_overlay();
+        let origin = self.current_origin();
+        self.reset_search_results();
+        self.search.active = true;
+        self.overlay = Overlay::SearchEdit(SearchEditPrompt {
+            input_pos: 0,
+            origin,
+        });
+        true
+    }
+
+    fn clear_search(&mut self) -> bool {
+        if !self.search.active {
+            return false;
+        }
+        self.reset_search_results();
+        true
+    }
+
+    fn swap_sides(&mut self) -> bool {
+        self.diff.swap_sides();
+        if self.search.active {
+            self.search.scope = self.search.scope.swap();
+            for m in &mut self.search.matches {
+                m.side = m.side.swap();
+            }
+        }
+        true
+    }
+
+    fn handle_help_key(&mut self, key: Key) -> InputOutcome {
+        match key {
+            Key::Ctrl('c' | 'C') => InputOutcome::Exit,
+            Key::Escape | Key::Enter | Key::Char('?' | 'q' | 'Q' | ' ') => {
+                self.overlay = Overlay::None;
+                InputOutcome::Redraw
+            }
+            _ => InputOutcome::Unchanged,
+        }
+    }
+
+    fn handle_goto_key(&mut self, key: Key) -> InputOutcome {
+        match key {
+            Key::Ctrl('c' | 'C') => return InputOutcome::Exit,
+            Key::Escape => {
+                self.dismiss_overlay();
+                return InputOutcome::Redraw;
+            }
+            Key::Enter => {
+                if let Overlay::Goto(prompt) = std::mem::take(&mut self.overlay) {
+                    if prompt.preview.is_none() {
+                        self.restore_origin(prompt.origin);
+                    }
+                    return InputOutcome::Redraw;
+                }
+                return InputOutcome::Unchanged;
+            }
+            _ => {}
+        }
+
+        let Overlay::Goto(prompt) = &mut self.overlay else {
+            return InputOutcome::Unchanged;
+        };
+
+        let needs_preview = match key {
+            Key::Char(ch) => {
+                if ch.is_control() {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input.insert(prompt.input_pos, ch);
+                prompt.input_pos += ch.len_utf8();
+                true
+            }
+            Key::Backspace => {
+                if prompt.input_pos == 0 {
+                    return InputOutcome::Unchanged;
+                }
+                let prev = prev_char_boundary(&prompt.input, prompt.input_pos);
+                prompt.input.remove(prev);
+                prompt.input_pos = prev;
+                true
+            }
+            Key::Delete => {
+                if prompt.input_pos >= prompt.input.len() {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input.remove(prompt.input_pos);
+                true
+            }
+            Key::Ctrl('u' | 'U') => {
+                if prompt.input.is_empty() {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input.clear();
+                prompt.input_pos = 0;
+                true
+            }
+            Key::Left => {
+                if prompt.input_pos == 0 {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = prev_char_boundary(&prompt.input, prompt.input_pos);
+                false
+            }
+            Key::Right => {
+                if prompt.input_pos >= prompt.input.len() {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = next_char_boundary(&prompt.input, prompt.input_pos);
+                false
+            }
+            Key::Home => {
+                if prompt.input_pos == 0 {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = 0;
+                false
+            }
+            Key::End => {
+                let len = prompt.input.len();
+                if prompt.input_pos == len {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = len;
+                false
+            }
+            _ => return InputOutcome::Unchanged,
+        };
+
+        if needs_preview {
+            self.refresh_goto_preview();
+        }
+        InputOutcome::Redraw
+    }
+
+    fn handle_search_key(&mut self, key: Key) -> InputOutcome {
+        match key {
+            Key::Ctrl('c' | 'C') => return InputOutcome::Exit,
+            Key::Escape => {
+                self.dismiss_overlay();
+                return InputOutcome::Redraw;
+            }
+            Key::Enter => {
+                self.overlay = Overlay::None;
+                if self.search.query.is_empty() {
+                    self.reset_search_results();
+                }
+                return InputOutcome::Redraw;
+            }
+            Key::Down | Key::Ctrl('n' | 'N') => {
+                return InputOutcome::from_changed(self.navigate(Navigation::NextMatch));
+            }
+            Key::Up | Key::Ctrl('p' | 'P') => {
+                return InputOutcome::from_changed(self.navigate(Navigation::PrevMatch));
+            }
+            _ => {}
+        }
+
+        let Overlay::SearchEdit(prompt) = &mut self.overlay else {
+            return InputOutcome::Unchanged;
+        };
+        let origin = prompt.origin;
+
+        let needs_refresh = match key {
+            Key::Char(ch) => {
+                if ch.is_control() {
+                    return InputOutcome::Unchanged;
+                }
+                self.search.query.insert(prompt.input_pos, ch);
+                prompt.input_pos += ch.len_utf8();
+                true
+            }
+            Key::Backspace => {
+                if prompt.input_pos == 0 {
+                    return InputOutcome::Unchanged;
+                }
+                let prev = prev_char_boundary(&self.search.query, prompt.input_pos);
+                self.search.query.remove(prev);
+                prompt.input_pos = prev;
+                true
+            }
+            Key::Delete => {
+                if prompt.input_pos >= self.search.query.len() {
+                    return InputOutcome::Unchanged;
+                }
+                self.search.query.remove(prompt.input_pos);
+                true
+            }
+            Key::Ctrl('u' | 'U') => {
+                if self.search.query.is_empty() {
+                    return InputOutcome::Unchanged;
+                }
+                self.search.query.clear();
+                prompt.input_pos = 0;
+                true
+            }
+            Key::Left => {
+                if prompt.input_pos == 0 {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = prev_char_boundary(&self.search.query, prompt.input_pos);
+                false
+            }
+            Key::Right => {
+                if prompt.input_pos >= self.search.query.len() {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = next_char_boundary(&self.search.query, prompt.input_pos);
+                false
+            }
+            Key::Home => {
+                if prompt.input_pos == 0 {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = 0;
+                false
+            }
+            Key::End => {
+                let len = self.search.query.len();
+                if prompt.input_pos == len {
+                    return InputOutcome::Unchanged;
+                }
+                prompt.input_pos = len;
+                false
+            }
+            Key::Tab => {
+                self.search.scope = self.search.scope.next();
+                true
+            }
+            Key::BackTab => {
+                self.search.scope = self.search.scope.prev();
+                true
+            }
+            Key::Ctrl('x' | 'X') => {
+                self.search.mode = self.search.mode.toggle();
+                true
+            }
+            _ => return InputOutcome::Unchanged,
+        };
+
+        if needs_refresh {
+            self.refresh_search_matches(Some(origin));
+        }
+        InputOutcome::Redraw
+    }
+
+    fn handle_normal_key(&mut self, key: Key) -> InputOutcome {
+        match key {
+            Key::Char('q' | 'Q') | Key::Ctrl('c' | 'C') => InputOutcome::Exit,
+            Key::Escape => {
+                if self.clear_search() {
+                    InputOutcome::Redraw
+                } else {
+                    InputOutcome::Exit
+                }
+            }
+            Key::Char('/') | Key::Ctrl('f' | 'F') => InputOutcome::from_changed(self.open_search()),
+            Key::Char(':') | Key::Ctrl('g' | 'G') => InputOutcome::from_changed(self.open_goto()),
+            Key::Char('s' | 'S') => InputOutcome::from_changed(self.swap_sides()),
+            Key::Char('e' | 'E') => InputOutcome::from_changed(self.toggle_endianness()),
+            Key::Char('d' | 'D') => InputOutcome::from_changed(self.toggle_diff_only()),
+            Key::Char('?') => InputOutcome::from_changed(self.open_help()),
+            Key::Left | Key::Char('h' | 'H') => {
+                InputOutcome::from_changed(self.navigate(Navigation::MoveBytes(-1)))
+            }
+            Key::Right | Key::Char('l' | 'L') => {
+                InputOutcome::from_changed(self.navigate(Navigation::MoveBytes(1)))
+            }
+            Key::Up | Key::Char('k' | 'K') => {
+                InputOutcome::from_changed(self.navigate(Navigation::MoveRows(-1)))
+            }
+            Key::Down | Key::Char('j' | 'J') => {
+                InputOutcome::from_changed(self.navigate(Navigation::MoveRows(1)))
+            }
+            Key::PageUp | Key::Ctrl('u' | 'U') => {
+                InputOutcome::from_changed(self.navigate(Navigation::PageUp))
+            }
+            Key::PageDown | Key::Ctrl('d' | 'D') => {
+                InputOutcome::from_changed(self.navigate(Navigation::PageDown))
+            }
+            Key::Home | Key::Char('g') => {
+                InputOutcome::from_changed(self.navigate(Navigation::JumpStart))
+            }
+            Key::End | Key::Char('G') => {
+                InputOutcome::from_changed(self.navigate(Navigation::JumpEnd))
+            }
+            Key::Tab | Key::Char('n' | 'N') => {
+                InputOutcome::from_changed(self.navigate(Navigation::NextHunk))
+            }
+            Key::BackTab | Key::Char('p' | 'P') => {
+                InputOutcome::from_changed(self.navigate(Navigation::PrevHunk))
+            }
+            Key::Char(']') => InputOutcome::from_changed(self.navigate(Navigation::NextMatch)),
+            Key::Char('[') => InputOutcome::from_changed(self.navigate(Navigation::PrevMatch)),
+            _ => InputOutcome::Unchanged,
+        }
+    }
+
+    fn navigate(&mut self, command: Navigation) -> bool {
         let prev = (self.cursor, self.scroll_row, self.diff_only);
         let layout = self.layout();
 
@@ -855,26 +969,27 @@ impl Viewer {
         (self.cursor, self.scroll_row, self.diff_only) != prev
     }
 
-    /// Select the byte rendered at 0-based viewport cell `(col, row)`, dismiss the
-    /// help modal if open, jump via the spatial diff minimap in the summary card,
-    /// toggle endianness when clicking the inspector `[LE]`/`[BE]` badge, toggle
-    /// search scope/mode badges in the search bar, or swap sides when clicking `⇄`.
-    ///
-    /// Returns `true` when viewer state changed.
-    pub fn click(&mut self, col: usize, row: usize) -> bool {
-        if self.help_open {
-            self.help_open = false;
+    fn click(&mut self, col: usize, row: usize) -> bool {
+        if matches!(self.overlay, Overlay::Help) {
+            self.overlay = Overlay::None;
             return true;
         }
 
         let layout = self.layout();
-        if !self.goto.open && self.search.active && layout.status.contains(col, row) {
+        if !matches!(self.overlay, Overlay::Goto(_))
+            && self.search.active
+            && layout.status.contains(col, row)
+        {
+            let origin = match &self.overlay {
+                Overlay::SearchEdit(prompt) => Some(prompt.origin),
+                _ => None,
+            };
             if let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
                 && col >= start
                 && col < end
             {
                 self.search.scope = self.search.scope.next();
-                self.refresh_search_matches(self.search.editing);
+                self.refresh_search_matches(origin);
                 return true;
             }
             if let Some((start, end)) = search_mode_pill_x(layout.status, self.search.scope)
@@ -882,7 +997,7 @@ impl Viewer {
                 && col < end
             {
                 self.search.mode = self.search.mode.toggle();
-                self.refresh_search_matches(self.search.editing);
+                self.refresh_search_matches(origin);
                 return true;
             }
         }
@@ -955,13 +1070,6 @@ impl Viewer {
         (offset < bytes_len).then_some(offset)
     }
 
-    /// Render a complete static ANSI frame for the current state and viewport.
-    ///
-    /// Side-effect-free: never mutates scroll or carries interactive diff state.
-    pub fn render_frame(&self) -> String {
-        render::render_frame(self)
-    }
-
     fn diff(&self) -> &DiffReport {
         &self.diff
     }
@@ -974,19 +1082,8 @@ impl Viewer {
         &self.search
     }
 
-    pub(super) fn goto(&self) -> &GotoState {
-        &self.goto
-    }
-
     pub(super) fn diff_display_rows(&self) -> &[DisplayRow] {
         &self.diff_display_rows
-    }
-
-    fn hunk_start_by_number(&self, number: usize) -> Option<usize> {
-        number
-            .checked_sub(1)
-            .and_then(|idx| self.diff.hunks().get(idx))
-            .map(|h| h.start)
     }
 
     fn jump_cursor_to(&mut self, offset: usize) {
@@ -1003,82 +1100,63 @@ impl Viewer {
         self.clamp_scroll();
     }
 
-    fn restore_goto_origin(&mut self) {
-        self.diff_only = self.goto.origin_diff_only;
-        if self.diff_only {
-            self.rebuild_diff_display_rows();
-        }
-        self.cursor = self
-            .goto
-            .origin_cursor
-            .min(self.diff.max_len().saturating_sub(1));
-        self.scroll_row = self.goto.origin_scroll;
-        self.clamp_scroll();
-    }
-
-    fn restore_search_origin(&mut self) {
-        self.diff_only = self.search.origin_diff_only;
-        if self.diff_only {
-            self.rebuild_diff_display_rows();
-        }
-        self.cursor = self
-            .search
-            .origin_cursor
-            .min(self.diff.max_len().saturating_sub(1));
-        self.scroll_row = self.search.origin_scroll;
-        self.clamp_scroll();
-    }
-
     fn refresh_goto_preview(&mut self) {
-        if self.goto.input.trim().is_empty() {
-            self.goto.preview = None;
-            self.goto.error = None;
-            self.restore_goto_origin();
+        let max_len = self.diff.max_len();
+        let hunk_count = self.diff.hunk_count();
+        let Overlay::Goto(prompt) = &mut self.overlay else {
+            return;
+        };
+        let origin = prompt.origin;
+
+        if prompt.input.trim().is_empty() {
+            prompt.preview = None;
+            prompt.error = None;
+            self.restore_origin(origin);
             return;
         }
 
-        match parse_goto_target(
-            &self.goto.input,
-            self.diff.max_len(),
-            self.diff.hunk_count(),
-        ) {
+        match parse_goto_target(&prompt.input, max_len, hunk_count) {
             Ok(GotoTarget::Offset(off)) => {
-                self.goto.preview = Some(GotoPreview {
+                prompt.preview = Some(GotoPreview {
                     offset: off,
                     hunk: None,
                 });
-                self.goto.error = None;
+                prompt.error = None;
                 self.jump_cursor_to(off);
             }
             Ok(GotoTarget::Hunk(num)) => {
-                if let Some(off) = self.hunk_start_by_number(num) {
-                    self.goto.preview = Some(GotoPreview {
+                if let Some(off) = num
+                    .checked_sub(1)
+                    .and_then(|idx| self.diff.hunks().get(idx))
+                    .map(|h| h.start)
+                {
+                    prompt.preview = Some(GotoPreview {
                         offset: off,
                         hunk: Some(num),
                     });
-                    self.goto.error = None;
+                    prompt.error = None;
                     self.jump_cursor_to(off);
                 } else {
-                    self.goto.preview = None;
-                    self.goto.error = Some("Hunk out of range");
-                    self.restore_goto_origin();
+                    prompt.preview = None;
+                    prompt.error = Some("Hunk out of range");
+                    self.restore_origin(origin);
                 }
             }
             Err(msg) => {
-                self.goto.preview = None;
-                self.goto.error = Some(msg);
-                self.restore_goto_origin();
+                prompt.preview = None;
+                prompt.error = Some(msg);
+                self.restore_origin(origin);
             }
         }
     }
 
-    fn refresh_search_matches(&mut self, anchor_at_origin: bool) {
+    fn refresh_search_matches(&mut self, origin: Option<ViewOrigin>) {
         if self.search.query.is_empty() {
             self.search.matches.clear();
             self.search.match_len = 0;
             self.search.invalid_hex = false;
-            if anchor_at_origin {
-                self.restore_search_origin();
+            if let Some(origin) = origin {
+                self.restore_origin(origin);
                 return;
             }
         } else {
@@ -1104,16 +1182,12 @@ impl Viewer {
                 },
             }
 
-            let anchor = if anchor_at_origin {
-                self.search.origin_cursor
-            } else {
-                self.cursor
-            };
+            let anchor = origin.map_or(self.cursor, |o| o.cursor);
             if let Some(off) = self.search.first_match_from(anchor) {
                 self.jump_cursor_to(off);
                 return;
-            } else if anchor_at_origin {
-                self.restore_search_origin();
+            } else if let Some(origin) = origin {
+                self.restore_origin(origin);
                 return;
             }
         }
@@ -1415,6 +1489,16 @@ mod tests {
         )
     }
 
+    fn type_chars(viewer: &mut Viewer, text: &str) {
+        for ch in text.chars() {
+            assert_eq!(viewer.handle_key(Key::Char(ch)), InputOutcome::Redraw);
+        }
+    }
+
+    fn click_at(viewer: &mut Viewer, col: usize, row: usize) -> InputOutcome {
+        viewer.handle_mouse(MouseEvent::LeftDown { col, row })
+    }
+
     #[test]
     fn empty_files_render_safely_and_ignore_navigation() {
         let report = DiffReport::compute(
@@ -1423,12 +1507,12 @@ mod tests {
         );
         let mut viewer = Viewer::new(report, 80, 24);
         assert_eq!(viewer.cursor(), 0);
-        assert!(!viewer.navigate(Navigation::MoveBytes(-5)));
-        assert!(!viewer.navigate(Navigation::MoveBytes(10)));
-        assert!(!viewer.navigate(Navigation::PageDown));
-        assert!(!viewer.navigate(Navigation::JumpEnd));
-        assert!(!viewer.navigate(Navigation::NextHunk));
-        assert!(!viewer.navigate(Navigation::PrevHunk));
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::PageDown), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::BackTab), InputOutcome::Unchanged);
         assert_eq!(viewer.cursor(), 0);
 
         let plain = strip_ansi(&viewer.render_frame());
@@ -1450,22 +1534,81 @@ mod tests {
         assert!(frame.contains("u16le:"));
         assert!(frame.contains("u32le:"));
 
-        assert!(viewer.navigate(Navigation::NextHunk));
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 64);
 
-        assert!(viewer.navigate(Navigation::NextHunk));
+        assert_eq!(viewer.handle_key(Key::Char('n')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 200);
 
         // Wrap forward to first hunk
-        assert!(viewer.navigate(Navigation::NextHunk));
+        assert_eq!(viewer.handle_key(Key::Char('N')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 4);
 
         // Wrap backward to last hunk
-        assert!(viewer.navigate(Navigation::PrevHunk));
+        assert_eq!(viewer.handle_key(Key::BackTab), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 200);
 
-        assert!(viewer.navigate(Navigation::PrevHunk));
+        assert_eq!(viewer.handle_key(Key::Char('p')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 64);
+    }
+
+    #[test]
+    fn normal_mode_keybindings_cover_navigation_and_exit() {
+        let mut viewer = Viewer::new(sample_report(), 120, 24);
+        let stride = viewer.layout().stride;
+        assert_eq!(viewer.cursor(), 4);
+
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 5);
+        assert_eq!(viewer.handle_key(Key::Char('l')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 6);
+        assert_eq!(viewer.handle_key(Key::Char('L')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 7);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 6);
+        assert_eq!(viewer.handle_key(Key::Char('h')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 5);
+        assert_eq!(viewer.handle_key(Key::Char('H')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4);
+
+        assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4 + stride);
+        assert_eq!(viewer.handle_key(Key::Char('j')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4 + 2 * stride);
+        assert_eq!(viewer.handle_key(Key::Up), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4 + stride);
+        assert_eq!(viewer.handle_key(Key::Char('k')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4);
+
+        assert_eq!(viewer.handle_key(Key::Ctrl('d')), InputOutcome::Redraw);
+        assert!(viewer.cursor() > 4);
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4);
+
+        assert_eq!(viewer.handle_key(Key::PageDown), InputOutcome::Redraw);
+        assert!(viewer.cursor() > 4);
+        assert_eq!(viewer.handle_key(Key::PageUp), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4);
+
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 255);
+        assert_eq!(viewer.handle_key(Key::Char('g')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 0);
+        assert_eq!(viewer.handle_key(Key::Char('G')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 255);
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 0);
+
+        // Unmapped keys leave viewer unchanged.
+        assert_eq!(viewer.handle_key(Key::Char('~')), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Unchanged);
+
+        // Exit bindings in normal mode without active search.
+        assert_eq!(viewer.handle_key(Key::Char('q')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Char('Q')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Ctrl('c')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Ctrl('C')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Exit);
     }
 
     #[test]
@@ -1495,16 +1638,16 @@ mod tests {
         assert!(viewer.resize(80, 14));
         assert!(strip_ansi(&viewer.render_frame()).contains("07D0"));
 
-        assert!(viewer.navigate(Navigation::JumpEnd));
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 4095);
         assert!(viewer.resize(120, 40));
         assert!(strip_ansi(&viewer.render_frame()).contains("@0x0FFF"));
 
-        assert!(viewer.navigate(Navigation::PageUp));
+        assert_eq!(viewer.handle_key(Key::PageUp), InputOutcome::Redraw);
         assert!(viewer.cursor() < 4095);
-        assert!(viewer.navigate(Navigation::JumpStart));
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 0);
-        assert!(!viewer.navigate(Navigation::MoveBytes(-1)));
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Unchanged);
     }
 
     #[test]
@@ -1788,8 +1931,11 @@ mod tests {
         // Cover narrow 8B/row, tight 8B/row, comfy 8B/row, tight 16B/row, and comfy 16B/row.
         for &(w, h) in &[(60, 20), (80, 24), (100, 24), (148, 28), (170, 28)] {
             let mut viewer = Viewer::new(report.clone(), w, h);
-            // Scroll down 2 rows so non-zero scroll_row is exercised too.
-            assert!(viewer.navigate(Navigation::ScrollRows(2)));
+            // Scroll down so non-zero scroll_row is exercised too.
+            assert_eq!(
+                viewer.handle_mouse(MouseEvent::ScrollDown { col: 0, row: 0 }),
+                InputOutcome::Redraw
+            );
             let layout = viewer.layout();
             let frame = strip_ansi(&viewer.render_frame());
             let grid: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
@@ -1817,14 +1963,14 @@ mod tests {
                         if hi_x < inner.right() {
                             assert_eq!(grid[y][hi_x], hex.chars().next().unwrap());
                             assert_eq!(viewer.byte_offset_at(hi_x, y), Some(expected_off));
-                            // Clicking moves cursor (or returns false if already selected).
-                            let changed = viewer.click(hi_x, y);
+                            // Clicking moves cursor (or returns Unchanged if already selected).
+                            let _ = click_at(&mut viewer, hi_x, y);
                             assert_eq!(viewer.cursor(), expected_off);
-                            assert!(
-                                !viewer.click(hi_x, y),
+                            assert_eq!(
+                                click_at(&mut viewer, hi_x, y),
+                                InputOutcome::Unchanged,
                                 "re-clicking cursor should not dirty"
                             );
-                            let _ = changed;
                         }
                         if lo_x < inner.right() {
                             assert_eq!(grid[y][lo_x], hex.chars().nth(1).unwrap());
@@ -1872,10 +2018,16 @@ mod tests {
 
             // Summary, gutter, inspector, status bar, and out-of-bounds clicks are ignored.
             let prev = viewer.cursor();
-            assert!(!viewer.click(5, 0));
-            assert!(!viewer.click(layout.gutter.x, layout.gutter.y + 2));
-            assert!(!viewer.click(5, h - 1));
-            assert!(!viewer.click(w + 10, h + 10));
+            assert_eq!(click_at(&mut viewer, 5, 0), InputOutcome::Unchanged);
+            assert_eq!(
+                click_at(&mut viewer, layout.gutter.x, layout.gutter.y + 2),
+                InputOutcome::Unchanged
+            );
+            assert_eq!(click_at(&mut viewer, 5, h - 1), InputOutcome::Unchanged);
+            assert_eq!(
+                click_at(&mut viewer, w + 10, h + 10),
+                InputOutcome::Unchanged
+            );
             assert_eq!(viewer.cursor(), prev);
         }
     }
@@ -1898,18 +2050,36 @@ mod tests {
         let row2_y = left_inner.y + 3; // '~' past max_len
 
         // Offset 12 exists in right pane (row 0, col 12) but is past EOF in left pane.
-        assert!(!viewer.click(layout.hex_byte_x(left_inner, 12), row0_y));
-        assert!(viewer.click(layout.hex_byte_x(right_inner, 12), row0_y));
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(left_inner, 12), row0_y),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(right_inner, 12), row0_y),
+            InputOutcome::Redraw
+        );
         assert_eq!(viewer.cursor(), 12);
 
         // Offset 18 is on row 1 (<EOF> in left pane, present in right pane).
-        assert!(!viewer.click(layout.hex_byte_x(left_inner, 2), row1_y));
-        assert!(viewer.click(layout.ascii_byte_x(right_inner, 2), row1_y));
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(left_inner, 2), row1_y),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            click_at(&mut viewer, layout.ascii_byte_x(right_inner, 2), row1_y),
+            InputOutcome::Redraw
+        );
         assert_eq!(viewer.cursor(), 18);
 
         // Trailing '~' row and past-EOF slots in right pane are ignored.
-        assert!(!viewer.click(layout.hex_byte_x(right_inner, 10), row1_y));
-        assert!(!viewer.click(layout.hex_byte_x(right_inner, 0), row2_y));
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(right_inner, 10), row1_y),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(right_inner, 0), row2_y),
+            InputOutcome::Unchanged
+        );
 
         // Empty files ignore clicks safely.
         let empty = DiffReport::compute(
@@ -1917,12 +2087,12 @@ mod tests {
             FileData::from_bytes("b.bin", Vec::new()),
         );
         let mut empty_viewer = Viewer::new(empty, 120, 24);
-        assert!(!empty_viewer.click(20, 6));
+        assert_eq!(click_at(&mut empty_viewer, 20, 6), InputOutcome::Unchanged);
         assert_eq!(empty_viewer.cursor(), 0);
     }
 
     #[test]
-    fn scroll_rows_shifts_viewport_and_clamps_cursor_into_view() {
+    fn scroll_wheel_shifts_viewport_and_clamps_cursor_into_view() {
         let mut viewer = Viewer::new(sample_report(), 120, 20);
         // Cursor starts at offset 4 (row 0, col 4).
         let layout = viewer.layout();
@@ -1930,25 +2100,41 @@ mod tests {
         assert_eq!(viewer.scroll_row(), 0);
 
         // Scrolling up at top is a no-op.
-        assert!(!viewer.navigate(Navigation::ScrollRows(-3)));
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollUp { col: 0, row: 0 }),
+            InputOutcome::Unchanged
+        );
 
         // Scrolling down 3 rows shifts viewport and pulls cursor down to row 3, preserving col 4.
-        assert!(viewer.navigate(Navigation::ScrollRows(3)));
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollDown { col: 0, row: 0 }),
+            InputOutcome::Redraw
+        );
         assert_eq!(viewer.scroll_row(), 3);
         assert_eq!(viewer.cursor(), 3 * layout.stride + 4);
 
-        // Move cursor into the middle of the viewport, then scroll down 1 row: cursor stays put.
-        assert!(viewer.navigate(Navigation::MoveRows(2)));
+        // Move cursor further down into the viewport, then scroll down: cursor stays put.
+        for _ in 0..4 {
+            assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
+        }
         let mid_cursor = viewer.cursor();
-        assert!(viewer.navigate(Navigation::ScrollRows(1)));
-        assert_eq!(viewer.scroll_row(), 4);
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollDown { col: 0, row: 0 }),
+            InputOutcome::Redraw
+        );
+        assert_eq!(viewer.scroll_row(), 6);
         assert_eq!(viewer.cursor(), mid_cursor);
 
         // Scrolling past bottom clamps to max_scroll, and further downward scrolling is a no-op.
-        assert!(viewer.navigate(Navigation::ScrollRows(1000)));
         let max_scroll = layout.total_rows.saturating_sub(layout.body_rows);
+        while viewer.handle_mouse(MouseEvent::ScrollDown { col: 0, row: 0 }) == InputOutcome::Redraw
+        {
+        }
         assert_eq!(viewer.scroll_row(), max_scroll);
-        assert!(!viewer.navigate(Navigation::ScrollRows(3)));
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollDown { col: 0, row: 0 }),
+            InputOutcome::Unchanged
+        );
     }
 
     #[test]
@@ -1965,95 +2151,96 @@ mod tests {
             FileData::from_bytes("right.bin", right),
         );
         let mut viewer = Viewer::new(report, 120, 24);
-        assert!(viewer.navigate(Navigation::JumpStart));
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 0);
 
-        // Open search and type "helo", move left, insert 'l' -> "hello".
-        assert!(viewer.open_search());
-        assert!(viewer.is_searching());
-        assert!(viewer.has_active_search());
-        for ch in ['h', 'e', 'l', 'o'] {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
+        // Open search via '/' and type "helo", move left, insert 'l' -> "hello".
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::SearchEdit(_)));
+        assert!(viewer.search().active);
+        type_chars(&mut viewer, "helo");
         assert_eq!(viewer.cursor(), 0); // "helo" not found -> stays at origin
         assert!(strip_ansi(&viewer.render_frame()).contains("No match"));
 
-        assert!(viewer.handle_search(SearchAction::MoveInputLeft));
-        assert!(viewer.handle_search(SearchAction::InsertChar('l')));
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('l')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 10); // live jump to first match (Left)
         let editing_frame = strip_ansi(&viewer.render_frame());
         assert!(editing_frame.contains("[BOTH]"));
         assert!(editing_frame.contains("1/3 (L)"));
 
-        // Step matches forward and backward with wrap-around.
-        assert!(viewer.handle_search(SearchAction::NextMatch));
+        // Step matches forward and backward with wrap-around (Down/Ctrl+N and Up/Ctrl+P).
+        assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 240); // Right-only match (distant row scrolled into view)
         assert!(strip_ansi(&viewer.render_frame()).contains("2/3 (R)"));
 
-        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.handle_key(Key::Ctrl('n')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 400); // Both panes match
         assert!(strip_ansi(&viewer.render_frame()).contains("3/3 (L+R)"));
 
-        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 10); // wraps to first match
 
-        assert!(viewer.handle_search(SearchAction::PrevMatch));
+        assert_eq!(viewer.handle_key(Key::Ctrl('p')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 400); // wraps to last match
 
-        // Switch scope to RIGHT only -> matches are [240, 400].
-        assert!(viewer.handle_search(SearchAction::PrevScope));
+        // Switch scope to RIGHT only via BackTab -> matches are [240, 400].
+        assert_eq!(viewer.handle_key(Key::BackTab), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 240);
         let right_frame = strip_ansi(&viewer.render_frame());
         assert!(right_frame.contains("[RIGHT]"));
         assert!(right_frame.contains("1/2"));
 
-        // Confirm search and step using normal-mode Navigation::NextMatch / PrevMatch.
-        assert!(viewer.handle_search(SearchAction::Confirm));
-        assert!(!viewer.is_searching());
-        assert!(viewer.has_active_search());
+        // Confirm search with Enter and step using normal-mode ']' / '['.
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
+        assert!(viewer.search().active);
         assert_eq!(viewer.cursor(), 240);
-        assert!(viewer.navigate(Navigation::NextMatch));
+        assert_eq!(viewer.handle_key(Key::Char(']')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 400);
-        assert!(viewer.navigate(Navigation::PrevMatch));
+        assert_eq!(viewer.handle_key(Key::Char('[')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 240);
 
         // Clicking the scope badge in committed search bar cycles scope (RIGHT -> BOTH).
         let layout = viewer.layout();
-        assert!(viewer.click(layout.status.x + 8, layout.status.y));
+        assert_eq!(
+            click_at(&mut viewer, layout.status.x + 8, layout.status.y),
+            InputOutcome::Redraw
+        );
         assert!(strip_ansi(&viewer.render_frame()).contains("[BOTH]"));
 
-        // Clear search restores normal status bar.
-        assert!(viewer.clear_search());
-        assert!(!viewer.has_active_search());
-        assert!(!viewer.clear_search());
+        // Escape clears committed active search (does NOT exit), next Escape exits.
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(!viewer.search().active);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Exit);
 
-        // Start a new search from offset 240, type "hello", then Cancel restores cursor 240.
-        assert!(viewer.open_search());
-        assert!(viewer.handle_search(SearchAction::NextScope)); // LEFT: [10, 400]
-        for ch in "hello".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
+        // Start a new search via Ctrl+F from offset 240, switch to LEFT with Tab, type "hello",
+        // then Escape cancels and restores cursor 240. Also verify typing 'q' inserts rather than quitting.
+        assert_eq!(viewer.handle_key(Key::Ctrl('f')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('q')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Backspace), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Redraw); // LEFT: [10, 400]
+        type_chars(&mut viewer, "hello");
         assert_eq!(viewer.cursor(), 400); // first match >= origin 240
-        assert!(viewer.handle_search(SearchAction::Cancel));
-        assert!(!viewer.is_searching());
-        assert!(!viewer.has_active_search());
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
+        assert!(!viewer.search().active);
         assert_eq!(viewer.cursor(), 240);
 
-        // Input editing helpers: Home, Delete, End, Backspace, ClearInput.
-        assert!(viewer.open_search());
-        for ch in "abc".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
-        assert!(viewer.handle_search(SearchAction::MoveInputHome));
-        assert!(!viewer.handle_search(SearchAction::MoveInputLeft));
-        assert!(viewer.handle_search(SearchAction::Delete)); // "bc"
-        assert!(viewer.handle_search(SearchAction::MoveInputEnd));
-        assert!(!viewer.handle_search(SearchAction::MoveInputRight));
-        assert!(viewer.handle_search(SearchAction::Backspace)); // "b"
-        assert!(viewer.handle_search(SearchAction::ClearInput)); // ""
-        assert!(!viewer.handle_search(SearchAction::ClearInput));
-        assert!(viewer.handle_search(SearchAction::Confirm)); // empty confirm clears active search
-        assert!(!viewer.has_active_search());
+        // Input editing helpers: Home, Delete, End, Backspace, Ctrl+U, control-char filter.
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "abc");
+        assert_eq!(viewer.handle_key(Key::Char('\n')), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Delete), InputOutcome::Redraw); // "bc"
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Backspace), InputOutcome::Redraw); // "b"
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Redraw); // ""
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw); // empty confirm clears active search
+        assert!(!viewer.search().active);
     }
 
     #[test]
@@ -2070,10 +2257,8 @@ mod tests {
             FileData::from_bytes("r.bin", right),
         );
         let mut viewer = Viewer::new(report, 160, 24);
-        assert!(viewer.open_search());
-        for ch in "cat".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "cat");
         assert_eq!(viewer.cursor(), 2);
 
         let layout = viewer.layout();
@@ -2111,7 +2296,7 @@ mod tests {
         assert_eq!(cells[layout.hex_byte_x(right_inner, 10)].bg, Some(BG_MATCH));
 
         // Jump to second match (equal bytes) -> cursor gets BG_CURSOR_EQ, rest gets BG_MATCH_ACTIVE in both.
-        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 10);
         let cells2 = parse_ansi_cells(viewer.render_frame().split('\n').nth(row_y).unwrap());
         assert_eq!(
@@ -2129,12 +2314,10 @@ mod tests {
 
         // Verify exact frame dimensions across tiny and wide viewports in both editing and committed modes,
         // including a query longer than the input field.
-        for ch in "0123456789abcdefghijklmnopqrstuvwxyz".chars() {
-            viewer.handle_search(SearchAction::InsertChar(ch));
-        }
+        type_chars(&mut viewer, "0123456789abcdefghijklmnopqrstuvwxyz");
         for committed in [false, true] {
             if committed {
-                viewer.handle_search(SearchAction::Confirm);
+                assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
             }
             for &(w, h) in &[(1, 1), (4, 2), (12, 4), (40, 6), (80, 24), (160, 24)] {
                 viewer.resize(w, h);
@@ -2182,7 +2365,7 @@ mod tests {
         // Clicking the swap control in the gutter header swaps sides without moving cursor.
         let layout = viewer.layout();
         let (swap_x, swap_y) = layout.swap_indicator_pos().expect("swap control visible");
-        assert!(viewer.click(swap_x, swap_y));
+        assert_eq!(click_at(&mut viewer, swap_x, swap_y), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 2);
 
         let after_plain = strip_ansi(&viewer.render_frame());
@@ -2194,32 +2377,42 @@ mod tests {
         assert!(after_plain.contains("L:0x20 (00100000 ' ') → R:0x63 (01100011 'c')"));
 
         // Non-header gutter cells do not trigger a swap.
-        assert!(!viewer.click(swap_x, swap_y + 1));
-        assert!(!viewer.click(swap_x, swap_y + 2));
+        assert_eq!(
+            click_at(&mut viewer, swap_x, swap_y + 1),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            click_at(&mut viewer, swap_x, swap_y + 2),
+            InputOutcome::Unchanged
+        );
 
-        // Swapping back via swap_sides() restores the exact original ANSI frame.
-        assert!(viewer.swap_sides());
+        // Typing 's' inside search inserts 's' rather than swapping sides.
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('s')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · mod.bin"));
+
+        // Swapping back via 's' restores the exact original ANSI frame.
+        assert_eq!(viewer.handle_key(Key::Char('s')), InputOutcome::Redraw);
         assert_eq!(viewer.render_frame(), before_frame);
 
-        // Tail byte inspector flips between EOF+ADD and EOF-DEL.
-        assert!(viewer.navigate(Navigation::JumpEnd));
+        // Tail byte inspector flips between EOF+ADD and EOF-DEL via 'S' / 's'.
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 35);
         assert!(strip_ansi(&viewer.render_frame()).contains("EOF+ADD"));
-        assert!(viewer.swap_sides());
+        assert_eq!(viewer.handle_key(Key::Char('S')), InputOutcome::Redraw);
         assert!(strip_ansi(&viewer.render_frame()).contains("EOF-DEL"));
-        assert!(viewer.swap_sides());
+        assert_eq!(viewer.handle_key(Key::Char('s')), InputOutcome::Redraw);
 
         // Active search with BOTH scope flips match sides and moves highlights to the opposite pane.
-        assert!(viewer.navigate(Navigation::JumpStart));
-        assert!(viewer.open_search());
-        for ch in "cat".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
-        assert!(viewer.handle_search(SearchAction::Confirm));
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "cat");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 2);
         assert!(strip_ansi(&viewer.render_frame()).contains("1/3 (L)"));
 
-        assert!(viewer.swap_sides());
+        assert_eq!(viewer.handle_key(Key::Char('s')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 2);
         let swapped_search_frame = viewer.render_frame();
         assert!(strip_ansi(&swapped_search_frame).contains("1/3 (R)"));
@@ -2239,31 +2432,29 @@ mod tests {
         assert_ne!(cells[layout.hex_byte_x(left_inner, 3)].bg, Some(BG_MATCH));
 
         // Active search with single-file scope flips LEFT <-> RIGHT to follow the swapped file.
-        assert!(viewer.open_search());
-        assert!(viewer.handle_search(SearchAction::NextScope)); // LEFT (mod.bin: 10, 20)
-        for ch in "cat".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
-        assert!(viewer.handle_search(SearchAction::Confirm));
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Redraw); // LEFT (mod.bin: 10, 20)
+        type_chars(&mut viewer, "cat");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 10);
         assert!(strip_ansi(&viewer.render_frame()).contains("[LEFT]"));
         assert!(strip_ansi(&viewer.render_frame()).contains("1/2"));
 
-        assert!(viewer.swap_sides());
+        assert_eq!(viewer.handle_key(Key::Char('s')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 10);
         let flipped_scope_plain = strip_ansi(&viewer.render_frame());
         assert!(flipped_scope_plain.contains("[RIGHT]"));
         assert!(flipped_scope_plain.contains("1/2"));
 
         // Tight 80-col layout (gutter_w == 1) also renders clickable `⇄`.
-        assert!(viewer.clear_search());
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
         assert!(viewer.resize(80, 24));
         let tight_layout = viewer.layout();
         let (tx, ty) = tight_layout
             .swap_indicator_pos()
             .expect("tight swap control");
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · orig.bin"));
-        assert!(viewer.click(tx, ty));
+        assert_eq!(click_at(&mut viewer, tx, ty), InputOutcome::Redraw);
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · mod.bin"));
     }
 
@@ -2368,20 +2559,16 @@ mod tests {
         );
 
         let mut viewer = Viewer::new(report, 120, 24);
-        assert!(viewer.navigate(Navigation::NextHunk)); // cursor -> 512 (hunk #2)
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Redraw); // cursor -> 512 (hunk #2)
         let origin_cursor = viewer.cursor();
         let origin_scroll = viewer.scroll_row();
         assert_eq!(origin_cursor, 512);
         assert!(origin_scroll > 0);
 
-        // Ignored while closed
-        assert!(!viewer.is_goto_open());
-        assert!(!viewer.handle_goto(GotoAction::InsertChar('a')));
-
-        // Open goto prompt
-        assert!(viewer.open_goto());
-        assert!(viewer.is_goto_open());
-        assert!(!viewer.open_goto()); // already open
+        // Open goto prompt with ':'
+        assert!(matches!(viewer.overlay(), Overlay::None));
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::Goto(_)));
 
         let empty_status = viewer
             .render_frame()
@@ -2392,9 +2579,7 @@ mod tests {
         assert!(strip_ansi(&empty_status).contains(" GOTO "));
 
         // Live preview hex jump -> 0x800 (2048) with green resolved offset in status bar
-        for ch in "0x800".chars() {
-            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
+        type_chars(&mut viewer, "0x800");
         assert_eq!(viewer.cursor(), 2048);
         let status_line = viewer
             .render_frame()
@@ -2410,7 +2595,7 @@ mod tests {
         assert_eq!(status_cells[at_col].fg, Some(FG_GREEN));
 
         // Invalid suffix shows error badge and restores origin cursor and scroll
-        assert!(viewer.handle_goto(GotoAction::InsertChar('z')));
+        assert_eq!(viewer.handle_key(Key::Char('z')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), origin_cursor);
         assert_eq!(viewer.scroll_row(), origin_scroll);
         let err_line = viewer
@@ -2428,61 +2613,54 @@ mod tests {
         assert_eq!(err_cells[err_col].fg, Some(FG_LEFT));
 
         // Backspace fixes input -> live preview returns to 2048
-        assert!(viewer.handle_goto(GotoAction::Backspace));
+        assert_eq!(viewer.handle_key(Key::Backspace), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 2048);
 
-        // Hunk target jump ("h3" -> hunk #3 at 2048, "h1" -> hunk #1 at 4)
-        assert!(viewer.handle_goto(GotoAction::ClearInput));
+        // Hunk target jump ("h1" -> hunk #1 at 4)
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), origin_cursor);
-        for ch in "h1".chars() {
-            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
+        type_chars(&mut viewer, "h1");
         assert_eq!(viewer.cursor(), 4);
         assert!(strip_ansi(&viewer.render_frame()).contains("H#1 @0x0004 (4)"));
 
         // Input editing operations and control-char filtering
-        assert!(!viewer.handle_goto(GotoAction::InsertChar('\n')));
-        assert!(viewer.handle_goto(GotoAction::MoveInputHome));
-        assert!(!viewer.handle_goto(GotoAction::MoveInputLeft));
-        assert!(viewer.handle_goto(GotoAction::Delete)); // "1" -> hex 0x1
+        assert_eq!(viewer.handle_key(Key::Char('\n')), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Delete), InputOutcome::Redraw); // "1" -> hex 0x1
         assert_eq!(viewer.cursor(), 1);
-        assert!(viewer.handle_goto(GotoAction::MoveInputEnd));
-        assert!(!viewer.handle_goto(GotoAction::MoveInputRight));
-        assert!(viewer.handle_goto(GotoAction::MoveInputLeft));
-        assert!(viewer.handle_goto(GotoAction::MoveInputRight));
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
 
-        // Cancel restores origin cursor and scroll
-        assert!(viewer.handle_goto(GotoAction::Cancel));
-        assert!(!viewer.is_goto_open());
+        // Escape cancels and restores origin cursor and scroll
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
         assert_eq!(viewer.cursor(), origin_cursor);
         assert_eq!(viewer.scroll_row(), origin_scroll);
 
-        // Decimal target confirmed with Enter keeps the jumped offset
-        assert!(viewer.open_goto());
-        for ch in "=100".chars() {
-            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
+        // Decimal target opened via Ctrl+G and confirmed with Enter keeps the jumped offset
+        assert_eq!(viewer.handle_key(Key::Ctrl('g')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "=100");
         assert_eq!(viewer.cursor(), 100);
-        assert!(viewer.handle_goto(GotoAction::Confirm));
-        assert!(!viewer.is_goto_open());
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
         assert_eq!(viewer.cursor(), 100);
 
         // Percentage target confirmed with Enter
-        assert!(viewer.open_goto());
-        for ch in "100%".chars() {
-            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "100%");
         assert_eq!(viewer.cursor(), 4095);
-        assert!(viewer.handle_goto(GotoAction::Confirm));
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 4095);
 
         // Confirm on invalid input closes and restores origin
-        assert!(viewer.open_goto());
-        for ch in "nope".chars() {
-            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
-        assert!(viewer.handle_goto(GotoAction::Confirm));
-        assert!(!viewer.is_goto_open());
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "nope");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
         assert_eq!(viewer.cursor(), 4095);
 
         // Empty file clamps safely and exact frame dimensions hold across all sizes
@@ -2491,16 +2669,15 @@ mod tests {
             FileData::from_bytes("b.bin", Vec::new()),
         );
         let mut empty_viewer = Viewer::new(empty, 80, 24);
-        assert!(empty_viewer.open_goto());
-        for ch in "0xFF".chars() {
-            assert!(empty_viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
+        assert_eq!(
+            empty_viewer.handle_key(Key::Char(':')),
+            InputOutcome::Redraw
+        );
+        type_chars(&mut empty_viewer, "0xFF");
         assert_eq!(empty_viewer.cursor(), 0);
         assert!(strip_ansi(&empty_viewer.render_frame()).contains("@0x0000 (0)"));
 
-        for ch in "0123456789abcdef0123456789".chars() {
-            empty_viewer.handle_goto(GotoAction::InsertChar(ch));
-        }
+        type_chars(&mut empty_viewer, "0123456789abcdef0123456789");
         for &(w, h) in &[(1, 1), (4, 2), (12, 4), (40, 6), (80, 24), (170, 36)] {
             empty_viewer.resize(w, h);
             let frame = empty_viewer.render_frame();
@@ -2528,8 +2705,6 @@ mod tests {
         let mut viewer = Viewer::new(report, 160, 24);
         assert_eq!(viewer.cursor(), 0);
         assert_eq!(viewer.endianness(), Endianness::Little);
-        assert_eq!(Endianness::Little.label(), "LE");
-        assert_eq!(Endianness::Big.label(), "BE");
 
         // Little-endian decoded values at offset 0:
         // u16le: 0x0201 (513) -> 0x2211 (8721)
@@ -2541,10 +2716,10 @@ mod tests {
         // Wide terminal (>=156) displays visual 8-bit diff indicator for L != R (0x01 ^ 0x11 = 0x10 -> 1 bit)
         assert!(le_plain.contains("Δ ···●····"));
 
-        // Toggle via API -> Big-endian:
+        // Toggle via 'e' -> Big-endian:
         // u16be: 0x0102 (258) -> 0x1122 (4386)
         // u32be: 0x01020304 (16909060) -> 0x11223344 (287454020)
-        assert!(viewer.toggle_endianness());
+        assert_eq!(viewer.handle_key(Key::Char('e')), InputOutcome::Redraw);
         assert_eq!(viewer.endianness(), Endianness::Big);
         let be_plain = strip_ansi(&viewer.render_frame());
         assert!(be_plain.contains("[BE]"));
@@ -2567,17 +2742,28 @@ mod tests {
         assert_eq!(rendered_badge, "[BE]");
 
         // Clicking outside badge on inspector border does not toggle
-        assert!(!viewer.click(badge_start - 1, layout.inspector.y));
-        assert!(!viewer.click(badge_end, layout.inspector.y));
+        assert_eq!(
+            click_at(&mut viewer, badge_start - 1, layout.inspector.y),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            click_at(&mut viewer, badge_end, layout.inspector.y),
+            InputOutcome::Unchanged
+        );
         assert_eq!(viewer.endianness(), Endianness::Big);
 
         // Clicking inside badge toggles back to LE
-        assert!(viewer.click(badge_start + 1, layout.inspector.y));
+        assert_eq!(
+            click_at(&mut viewer, badge_start + 1, layout.inspector.y),
+            InputOutcome::Redraw
+        );
         assert_eq!(viewer.endianness(), Endianness::Little);
         assert!(strip_ansi(&viewer.render_frame()).contains("[LE]"));
 
         // Wide terminal on equal byte (offset 4) shows signed i16 preview and remains centered
-        assert!(viewer.navigate(Navigation::MoveBytes(4)));
+        for _ in 0..4 {
+            assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Redraw);
+        }
         let eq_plain = strip_ansi(&viewer.render_frame());
         assert!(eq_plain.contains("i16le:"));
         let lines: Vec<&str> = eq_plain.lines().collect();
@@ -2592,13 +2778,12 @@ mod tests {
     }
 
     #[test]
-    fn help_modal_renders_keybindings_legend_dismisses_on_click_and_keeps_exact_dimensions() {
+    fn help_modal_renders_dismisses_on_key_or_click_suppresses_scroll_and_keeps_dimensions() {
         let mut viewer = Viewer::new(sample_report(), 120, 32);
-        assert!(!viewer.is_help_open());
-        assert!(!viewer.close_help());
+        assert!(matches!(viewer.overlay(), Overlay::None));
 
-        assert!(viewer.toggle_help());
-        assert!(viewer.is_help_open());
+        assert_eq!(viewer.handle_key(Key::Char('?')), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::Help));
 
         for &(w, h) in &[(80, 24), (120, 32), (170, 36)] {
             viewer.resize(w, h);
@@ -2619,24 +2804,57 @@ mod tests {
             assert!(plain.contains("Press ? or Esc or click to close"));
         }
 
-        // Clicking anywhere while help is open dismisses it without moving cursor or swapping
+        // Scroll wheel and unrelated keys are suppressed while Help is open.
         let cursor_before = viewer.cursor();
+        let scroll_before = viewer.scroll_row();
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollDown { col: 10, row: 10 }),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            viewer.handle_mouse(MouseEvent::ScrollUp { col: 10, row: 10 }),
+            InputOutcome::Unchanged
+        );
+        for ignored in [
+            Key::Down,
+            Key::Char('j'),
+            Key::Char('s'),
+            Key::Char('e'),
+            Key::Char('d'),
+            Key::Char('/'),
+            Key::Char(':'),
+        ] {
+            assert_eq!(viewer.handle_key(ignored), InputOutcome::Unchanged);
+        }
+        assert!(matches!(viewer.overlay(), Overlay::Help));
+        assert_eq!(viewer.cursor(), cursor_before);
+        assert_eq!(viewer.scroll_row(), scroll_before);
+
+        // Clicking anywhere while Help is open dismisses it without moving cursor or swapping.
         let layout = viewer.layout();
         let (swap_x, swap_y) = layout.swap_indicator_pos().unwrap();
-        assert!(viewer.click(swap_x, swap_y));
-        assert!(!viewer.is_help_open());
+        assert_eq!(click_at(&mut viewer, swap_x, swap_y), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
         assert_eq!(viewer.cursor(), cursor_before);
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · a.bin"));
 
-        // Reopen and close via close_help()
-        assert!(viewer.toggle_help());
-        assert!(viewer.is_help_open());
-        assert!(viewer.close_help());
-        assert!(!viewer.is_help_open());
-        assert!(!viewer.close_help());
+        // Every Help dismissal key closes Help and returns Redraw.
+        for dismiss_key in [
+            Key::Escape,
+            Key::Enter,
+            Key::Char('?'),
+            Key::Char('q'),
+            Key::Char('Q'),
+            Key::Char(' '),
+        ] {
+            assert_eq!(viewer.handle_key(Key::Char('?')), InputOutcome::Redraw);
+            assert!(matches!(viewer.overlay(), Overlay::Help));
+            assert_eq!(viewer.handle_key(dismiss_key), InputOutcome::Redraw);
+            assert!(matches!(viewer.overlay(), Overlay::None));
+        }
 
-        // Exact frame dimensions across tiny-to-wide viewports while help is open
-        assert!(viewer.toggle_help());
+        // Exact frame dimensions across tiny-to-wide viewports while Help is open.
+        assert_eq!(viewer.handle_key(Key::Char('?')), InputOutcome::Redraw);
         for &(w, h) in &[
             (1, 1),
             (3, 3),
@@ -2660,6 +2878,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn modal_precedence_escape_chain_ctrl_c_and_overlay_switching() {
+        let mut left = vec![0x20u8; 256];
+        left[0..2].copy_from_slice(&[0x99, 0x88]);
+        let mut right = left.clone();
+        left[16..20].copy_from_slice(b"mark");
+        right[128..132].copy_from_slice(b"mark");
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 120, 24);
+
+        // Commit an active search for "mark".
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "mark");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert!(viewer.search().active);
+        assert_eq!(viewer.cursor(), 16);
+
+        // Help over committed search: Esc closes Help -> Esc clears search -> Esc exits.
+        assert_eq!(viewer.handle_key(Key::Char('?')), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::Help));
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
+        assert!(viewer.search().active);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(!viewer.search().active);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Exit);
+
+        // Goto over committed search: Esc cancels Goto & restores cursor, preserving committed search.
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "mark");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 16);
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "=200");
+        assert_eq!(viewer.cursor(), 200);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert!(matches!(viewer.overlay(), Overlay::None));
+        assert_eq!(viewer.cursor(), 16);
+        assert!(viewer.search().active);
+
+        // Ctrl+C exits immediately from every overlay state.
+        assert_eq!(viewer.handle_key(Key::Ctrl('c')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Char('?')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Ctrl('c')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Ctrl('C')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Ctrl('c')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Ctrl('c')), InputOutcome::Exit);
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+
+        // Direct overlay transitions cleanly restore prior transient prompt state.
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert!(viewer.is_diff_only());
+        let origin_cursor = viewer.cursor();
+
+        // Open Goto, preview an equal offset (exiting diff_only), then switch directly to Search:
+        // Goto's origin (cursor + diff_only) must be restored before Search captures its origin.
+        assert!(viewer.open_goto());
+        assert_eq!(viewer.handle_key(Key::Char('0')), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 0);
+        assert!(!viewer.is_diff_only());
+        assert!(viewer.open_search());
+        assert!(matches!(viewer.overlay(), Overlay::SearchEdit(_)));
+        assert_eq!(viewer.cursor(), origin_cursor);
+        assert!(viewer.is_diff_only());
+
+        // Type a query that jumps to an equal byte, then switch directly to Help:
+        // uncommitted Search must be cleared and its origin restored.
+        assert_eq!(viewer.handle_key(Key::Ctrl('x')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "99 88");
+        assert_eq!(viewer.cursor(), 0);
+        assert!(!viewer.is_diff_only());
+        assert!(viewer.open_help());
+        assert!(matches!(viewer.overlay(), Overlay::Help));
+        assert!(!viewer.search().active);
+        assert_eq!(viewer.cursor(), origin_cursor);
+        assert!(viewer.is_diff_only());
+
+        // Switching from Help directly to Goto dismisses Help cleanly.
+        assert!(viewer.open_goto());
+        assert!(matches!(viewer.overlay(), Overlay::Goto(_)));
     }
 
     #[test]
@@ -2692,11 +3002,17 @@ mod tests {
 
         // Clicking near the middle of the minimap jumps cursor near half the file.
         let mid_col = (bar_start + bar_end) / 2;
-        assert!(viewer.click(mid_col, summary_y));
+        assert_eq!(
+            click_at(&mut viewer, mid_col, summary_y),
+            InputOutcome::Redraw
+        );
         assert!(viewer.cursor() > 400 && viewer.cursor() < 700);
 
         // Clicking the rightmost cell jumps near EOF.
-        assert!(viewer.click(bar_end - 1, summary_y));
+        assert_eq!(
+            click_at(&mut viewer, bar_end - 1, summary_y),
+            InputOutcome::Redraw
+        );
         assert!(viewer.cursor() > 950);
     }
 
@@ -2712,21 +3028,17 @@ mod tests {
             FileData::from_bytes("r.bin", right),
         );
         let mut viewer = Viewer::new(report, 160, 24);
-        assert!(viewer.open_search());
-        assert!(viewer.handle_search(SearchAction::ToggleMode)); // STR -> HEX
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Ctrl('x')), InputOutcome::Redraw); // STR -> HEX
         assert!(strip_ansi(&viewer.render_frame()).contains("[HEX]"));
 
         // Invalid partial hex shows "Invalid hex" without crashing.
-        for ch in "DE A".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
+        type_chars(&mut viewer, "DE A");
         assert!(strip_ansi(&viewer.render_frame()).contains("Invalid hex"));
 
         // Wildcard hex pattern "DE ?? BE EF" matches 4 bytes at offset 4 (L) and offset 20 (R).
-        assert!(viewer.handle_search(SearchAction::ClearInput));
-        for ch in "DE ?? BE EF".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "DE ?? BE EF");
         assert_eq!(viewer.cursor(), 4);
         let frame = viewer.render_frame();
         let plain = strip_ansi(&frame);
@@ -2752,14 +3064,17 @@ mod tests {
         );
 
         // Next match jumps to right-only match at 20.
-        assert!(viewer.handle_search(SearchAction::NextMatch));
+        assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 20);
         assert!(strip_ansi(&viewer.render_frame()).contains("2/2 (R)"));
 
         // Clicking [HEX] pill toggles back to [STR].
         let (mode_start, _) =
             layout::search_mode_pill_x(layout.status, viewer.search().scope).unwrap();
-        assert!(viewer.click(mode_start + 1, layout.status.y));
+        assert_eq!(
+            click_at(&mut viewer, mode_start + 1, layout.status.y),
+            InputOutcome::Redraw
+        );
         assert!(strip_ansi(&viewer.render_frame()).contains("[STR]"));
     }
 
@@ -2780,7 +3095,7 @@ mod tests {
         assert_eq!(viewer.cursor(), 33);
         assert!(!viewer.is_diff_only());
 
-        assert!(viewer.toggle_diff_only());
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
         assert!(viewer.is_diff_only());
         let plain = strip_ansi(&viewer.render_frame());
         assert!(plain.contains("[DIFF ONLY]"));
@@ -2789,11 +3104,11 @@ mod tests {
         assert!(plain.contains("0140"));
 
         // Moving down one row skips the fold divider straight to row 20 (offset 321), preserving col 1.
-        assert!(viewer.navigate(Navigation::MoveRows(1)));
+        assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 321);
 
         // Moving back up returns to row 2 (offset 33).
-        assert!(viewer.navigate(Navigation::MoveRows(-1)));
+        assert_eq!(viewer.handle_key(Key::Up), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 33);
 
         // Clicking a fold divider row is ignored; clicking a byte on diff row 20 selects it.
@@ -2801,16 +3116,20 @@ mod tests {
         let left_inner = layout.left_pane.inner();
         let fold0_y = left_inner.y + 1; // leading fold (rows 0..2)
         let row20_y = left_inner.y + 4; // fold0, row2, fold(3..20), row20
-        assert!(!viewer.click(layout.hex_byte_x(left_inner, 0), fold0_y));
-        assert!(viewer.click(layout.hex_byte_x(left_inner, 2), row20_y));
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(left_inner, 0), fold0_y),
+            InputOutcome::Unchanged
+        );
+        assert_eq!(
+            click_at(&mut viewer, layout.hex_byte_x(left_inner, 2), row20_y),
+            InputOutcome::Redraw
+        );
         assert_eq!(viewer.cursor(), 322);
 
         // Jumping to an equal offset via go-to-offset automatically exits diff-only so it's visible.
-        assert!(viewer.open_goto());
-        for ch in "=0".chars() {
-            assert!(viewer.handle_goto(GotoAction::InsertChar(ch)));
-        }
-        assert!(viewer.handle_goto(GotoAction::Confirm));
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "=0");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 0);
         assert!(!viewer.is_diff_only());
 
@@ -2820,28 +3139,26 @@ mod tests {
             FileData::from_bytes("b.bin", vec![1; 64]),
         );
         let mut same_viewer = Viewer::new(same, 120, 24);
-        assert!(same_viewer.toggle_diff_only());
+        assert_eq!(same_viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
         assert!(strip_ansi(&same_viewer.render_frame()).contains("<no differences (d for full)>"));
 
         // Regression 1: canceling Goto or Search after live-previewing an equal offset restores diff_only.
-        assert!(viewer.toggle_diff_only());
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
         assert!(viewer.is_diff_only());
         let orig_cursor = viewer.cursor();
-        assert!(viewer.open_goto());
-        assert!(viewer.handle_goto(GotoAction::InsertChar('0'))); // equal offset -> live preview exits diff_only
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('0')), InputOutcome::Redraw); // equal offset -> live preview exits diff_only
         assert!(!viewer.is_diff_only());
-        assert!(viewer.handle_goto(GotoAction::Cancel));
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
         assert!(viewer.is_diff_only());
         assert_eq!(viewer.cursor(), orig_cursor);
 
-        assert!(viewer.open_search());
-        assert!(viewer.handle_search(SearchAction::ToggleMode)); // HEX
-        for ch in "99 88".chars() {
-            assert!(viewer.handle_search(SearchAction::InsertChar(ch)));
-        }
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Ctrl('x')), InputOutcome::Redraw); // HEX
+        type_chars(&mut viewer, "99 88");
         assert_eq!(viewer.cursor(), 4);
         assert!(!viewer.is_diff_only()); // matched equal bytes at offset 4
-        assert!(viewer.handle_search(SearchAction::Cancel));
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
         assert!(viewer.is_diff_only());
         assert_eq!(viewer.cursor(), orig_cursor);
 
@@ -2857,8 +3174,8 @@ mod tests {
             160,
             24,
         );
-        assert!(v2.toggle_diff_only());
-        assert!(v2.navigate(Navigation::JumpStart));
+        assert_eq!(v2.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert_eq!(v2.handle_key(Key::Home), InputOutcome::Redraw);
         assert_eq!(v2.cursor(), 0);
         assert!(v2.resize(80, 24)); // stride 16 -> 8; row 0 (0..8) is now folded
         assert_eq!(v2.cursor() / 8, 1); // snapped onto visible diff row 1
@@ -2872,14 +3189,12 @@ mod tests {
             120,
             24,
         );
-        assert!(same_search.open_search());
-        for ch in "hello".chars() {
-            assert!(same_search.handle_search(SearchAction::InsertChar(ch)));
-        }
-        assert!(same_search.handle_search(SearchAction::Confirm));
-        assert!(same_search.toggle_diff_only());
+        assert_eq!(same_search.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut same_search, "hello");
+        assert_eq!(same_search.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert_eq!(same_search.handle_key(Key::Char('d')), InputOutcome::Redraw);
         assert!(same_search.is_diff_only());
-        assert!(same_search.navigate(Navigation::NextMatch));
+        assert_eq!(same_search.handle_key(Key::Char(']')), InputOutcome::Redraw);
         assert_eq!(same_search.cursor(), 12);
         assert!(!same_search.is_diff_only());
     }
