@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Synced the interactive help modal (`?`) with CLI `--help` usage so all active shortcuts (`Tab`/`Shift+Tab`, `Home`/`End`, diff minimap scrubbing, `]`/`[`, `Ctrl+C`, and `Esc` search-clear precedence) are documented consistently.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

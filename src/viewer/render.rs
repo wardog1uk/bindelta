@@ -16,7 +16,10 @@ use super::layout::{
 };
 use super::prompt::LinePrompt;
 use super::rows::DisplayRow;
-use super::{GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
+use super::{
+    GotoPrompt, KEYBINDINGS, KeybindingDoc, KeybindingSection, MatchHighlight, Overlay, SearchMode,
+    Viewer,
+};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -1279,8 +1282,46 @@ fn paint_help_modal(canvas: &mut Canvas, layout: &Layout) {
 
     canvas.dim_all();
 
-    let desired_w = 76usize;
-    let desired_h = 16usize;
+    let nav_keys: Vec<&KeybindingDoc> = KEYBINDINGS
+        .iter()
+        .filter(|k| k.section == KeybindingSection::Navigation)
+        .collect();
+    let action_keys: Vec<&KeybindingDoc> = KEYBINDINGS
+        .iter()
+        .filter(|k| k.section == KeybindingSection::Actions)
+        .collect();
+
+    let nav_key_w = nav_keys
+        .iter()
+        .map(|k| k.modal_keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    let action_key_w = action_keys
+        .iter()
+        .map(|k| k.modal_keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    let nav_col_w = nav_keys
+        .iter()
+        .map(|k| nav_key_w + 1 + k.modal_desc.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("NAVIGATION".len());
+    let action_col_w = action_keys
+        .iter()
+        .map(|k| action_key_w + 1 + k.modal_desc.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("SEARCH, VIEW & ACTIONS".len());
+
+    // Inner width needed for two side-by-side columns with 1-cell outer margins and a 1-cell gap.
+    let col2_offset = 1 + nav_col_w + 1;
+    let min_two_col_inner_w = col2_offset + action_col_w + 1;
+    let desired_w = min_two_col_inner_w + 2;
+    let two_col_rows = nav_keys.len().max(action_keys.len());
+    // Header + key rows + divider + legend header + 2 legend rows + blank gap + footer + 2 borders.
+    let desired_h = two_col_rows + 9;
+
     let modal_w = if layout.width >= desired_w + 2 {
         desired_w
     } else if layout.width >= 6 {
@@ -1327,33 +1368,13 @@ fn paint_help_modal(canvas: &mut Canvas, layout: &Layout) {
     let footer_text = "Press ? or Esc or click to close";
     let footer_y = inner.bottom() - 1;
     let content_h = inner.h.saturating_sub(1);
-    let col2_x = inner.x + 33;
-    let two_cols = inner.w >= 66;
-
-    let key_rows: [(&str, &str, &str, &str); 7] = [
-        (
-            "↑/↓  j/k",
-            "Move row",
-            "/  Ctrl+F",
-            "Find STR/HEX (^X, [/] match)",
-        ),
-        (
-            "←/→  h/l",
-            "Move byte",
-            ":  Ctrl+G",
-            "Go to offset (0x/=dec/%/h#)",
-        ),
-        ("PgUp/Dn", "Page (Ctrl+U/D)", "s", "Swap left/right panes"),
-        (
-            "g / G",
-            "Start / End of file",
-            "e",
-            "Toggle endianness (LE/BE)",
-        ),
-        ("n / p", "Next / Prev hunk", "d", "Toggle diff-only view"),
-        ("Click", "Byte / ⇄ / [LE]", "?", "Toggle help & legend"),
-        ("Wheel", "Scroll viewport", "q / Esc", "Quit / close prompt"),
-    ];
+    let col2_x = inner.x + col2_offset;
+    let two_cols = inner.w >= min_two_col_inner_w;
+    let row_count = if two_cols {
+        two_col_rows
+    } else {
+        nav_keys.len()
+    };
 
     let mut y = inner.y;
     let content_bottom = inner.y + content_h;
@@ -1378,39 +1399,51 @@ fn paint_help_modal(canvas: &mut Canvas, layout: &Layout) {
         y += 1;
     }
 
-    for (k1, d1, k2, d2) in key_rows {
+    let paint_key_entry = |canvas: &mut Canvas,
+                           x: usize,
+                           y: usize,
+                           limit: usize,
+                           key_w: usize,
+                           key_fg: Color,
+                           entry: &KeybindingDoc| {
+        let padded = format!("{:<key_w$}", entry.modal_keys);
+        canvas.put_spans(
+            x,
+            y,
+            limit,
+            &[
+                Span::bold(&padded, key_fg),
+                Span::new(" ", FG_PRIMARY),
+                Span::new(entry.modal_desc, FG_PRIMARY),
+            ],
+            BG_SURFACE,
+        );
+    };
+
+    for idx in 0..row_count {
         if y >= content_bottom {
             break;
         }
         let left_limit = if two_cols {
-            col2_x.min(inner.right())
+            col2_x.saturating_sub(1).min(inner.right())
         } else {
             inner.right()
         };
-        let k1_padded = format!("{k1:<10}");
-        canvas.put_spans(
-            inner.x + 1,
-            y,
-            left_limit,
-            &[
-                Span::bold(&k1_padded, FG_MOD),
-                Span::new(" ", FG_PRIMARY),
-                Span::new(d1, FG_PRIMARY),
-            ],
-            BG_SURFACE,
-        );
-        if two_cols && col2_x < inner.right() {
-            let k2_padded = format!("{k2:<10}");
-            canvas.put_spans(
+        if let Some(entry) = nav_keys.get(idx) {
+            paint_key_entry(canvas, inner.x + 1, y, left_limit, nav_key_w, FG_MOD, entry);
+        }
+        if two_cols
+            && col2_x < inner.right()
+            && let Some(entry) = action_keys.get(idx)
+        {
+            paint_key_entry(
+                canvas,
                 col2_x,
                 y,
                 inner.right(),
-                &[
-                    Span::bold(&k2_padded, FG_SKY),
-                    Span::new(" ", FG_PRIMARY),
-                    Span::new(d2, FG_PRIMARY),
-                ],
-                BG_SURFACE,
+                action_key_w,
+                FG_SKY,
+                entry,
             );
         }
         y += 1;

@@ -15,6 +15,133 @@ use self::rows::{RowGeometry, RowProjection};
 
 const MOUSE_SCROLL_ROWS: isize = 3;
 
+/// Grouping for documented interactive shortcuts in the **Viewer** help modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeybindingSection {
+    Navigation,
+    Actions,
+}
+
+/// Single-source-of-truth keybinding entry rendered by both CLI `--help` usage
+/// and the interactive **Viewer** help modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeybindingDoc {
+    pub section: KeybindingSection,
+    pub cli_keys: &'static str,
+    pub cli_desc: &'static str,
+    pub modal_keys: &'static str,
+    pub modal_desc: &'static str,
+}
+
+/// Complete documented shortcut list shared between CLI usage and the **Viewer** help modal.
+pub(crate) const KEYBINDINGS: &[KeybindingDoc] = &[
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "↑/↓, k/j",
+        cli_desc: "Move cursor by row",
+        modal_keys: "↑/↓  k/j",
+        modal_desc: "Move row",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "←/→, h/l",
+        cli_desc: "Move cursor by 1 byte",
+        modal_keys: "←/→  h/l",
+        modal_desc: "Move byte",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "Click",
+        cli_desc: "Select a byte, scrub diff map, swap ⇄, or toggle [LE]/[BE]",
+        modal_keys: "Click",
+        modal_desc: "Byte/diff map/⇄/[LE]",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "Scroll wheel",
+        cli_desc: "Scroll viewport up or down",
+        modal_keys: "Scroll wheel",
+        modal_desc: "Scroll viewport",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "PgUp/PgDn, Ctrl+U/D",
+        cli_desc: "Scroll by page",
+        modal_keys: "PgUp/PgDn",
+        modal_desc: "Page (Ctrl+U/D)",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "g/Home, G/End",
+        cli_desc: "Jump to start or end of file",
+        modal_keys: "g/Home G/End",
+        modal_desc: "Start / End of file",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Navigation,
+        cli_keys: "n/Tab, p/Shift+Tab",
+        cli_desc: "Jump to next or previous diff hunk",
+        modal_keys: "Tab/Shift+Tab",
+        modal_desc: "Next/Prev hunk (n/p)",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: ":, Ctrl+G",
+        cli_desc: "Go to offset (0x hex, =dec, %, or h# hunk)",
+        modal_keys: ":  Ctrl+G",
+        modal_desc: "Go to (0x, =dec, %, h#)",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "s, Click ⇄",
+        cli_desc: "Swap left and right files",
+        modal_keys: "s",
+        modal_desc: "Swap left/right panes (⇄)",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "e, Click [LE]/[BE]",
+        cli_desc: "Toggle little-endian / big-endian inspector decoding",
+        modal_keys: "e",
+        modal_desc: "Toggle endianness (LE/BE)",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "d",
+        cli_desc: "Toggle diff-only folded view",
+        modal_keys: "d",
+        modal_desc: "Toggle diff-only view",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "/, Ctrl+F",
+        cli_desc: "Find string or hex (Tab: scope, Ctrl+X: STR/HEX, ↑/↓: match)",
+        modal_keys: "/  Ctrl+F",
+        modal_desc: "Find STR/HEX (Tab/^X/↑↓)",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "] / [",
+        cli_desc: "Jump to next or previous search match",
+        modal_keys: "] / [",
+        modal_desc: "Next / Prev search match",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "?",
+        cli_desc: "Toggle help & color legend overlay",
+        modal_keys: "?",
+        modal_desc: "Toggle help & legend",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
+        cli_keys: "q, Esc, Ctrl+C",
+        cli_desc: "Close overlay / Clear search / Quit",
+        modal_keys: "q/Esc/Ctrl+C",
+        modal_desc: "Close/Clear search/Quit",
+    },
+];
+
 /// Platform-normalized keystroke delivered across the **Viewer** input seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {

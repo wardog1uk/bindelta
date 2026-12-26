@@ -1,6 +1,8 @@
 use std::ffi::OsString;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+
+use crate::viewer::KEYBINDINGS;
 
 /// Format the package name and version line.
 pub(crate) fn format_version() -> String {
@@ -14,6 +16,26 @@ pub(crate) fn format_usage(program: &str) -> String {
     } else {
         program
     };
+
+    let key_col_w = KEYBINDINGS
+        .iter()
+        .map(|entry| entry.cli_keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut keybindings = String::new();
+    for (idx, entry) in KEYBINDINGS.iter().enumerate() {
+        if idx > 0 {
+            keybindings.push('\n');
+        }
+        let pad = key_col_w - entry.cli_keys.chars().count() + 2;
+        let _ = write!(
+            keybindings,
+            "  {}{}{}",
+            entry.cli_keys,
+            " ".repeat(pad),
+            entry.cli_desc
+        );
+    }
 
     format!(
         "\
@@ -34,21 +56,7 @@ Examples:
   {program} -- -left.bin -right.bin
 
 Keybindings:
-  ↑/↓, k/j             Move cursor by row
-  ←/→, h/l             Move cursor by 1 byte
-  Click                Select a byte, scrub diff map, swap ⇄, or toggle [LE]/[BE]
-  Scroll wheel         Scroll viewport up or down
-  PgUp/PgDn, Ctrl+U/D  Scroll by page
-  g/Home, G/End        Jump to start or end of file
-  n/Tab, p/Shift+Tab   Jump to next or previous diff hunk
-  :, Ctrl+G            Go to offset (0x hex, =dec, %, or h# hunk)
-  s, Click ⇄           Swap left and right files
-  e, Click [LE]/[BE]   Toggle little-endian / big-endian inspector decoding
-  d                    Toggle diff-only folded view
-  /, Ctrl+F            Find string or hex (Tab: scope, Ctrl+X: STR/HEX, ↑/↓: match)
-  ] / [                Jump to next or previous search match
-  ?                    Toggle help & color legend overlay
-  q, Esc, Ctrl+C       Close overlay / Clear search / Quit",
+{keybindings}",
         pkg = env!("CARGO_PKG_NAME"),
         ver = env!("CARGO_PKG_VERSION"),
         desc = env!("CARGO_PKG_DESCRIPTION"),

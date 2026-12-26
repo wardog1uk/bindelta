@@ -438,4 +438,99 @@ mod tests {
                 .starts_with("error: output error:")
         );
     }
+
+    #[test]
+    fn cli_usage_and_viewer_help_modal_stay_in_sync_on_all_keybindings() {
+        let usage = cli::format_usage("bindelta");
+        assert!(!usage.ends_with('\n'));
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", vec![0x41; 64]),
+            FileData::from_bytes("b.bin", vec![0x42; 64]),
+        );
+        let mut viewer = Viewer::new(report, 120, 32);
+        assert_eq!(
+            viewer.handle_key(Key::Char('?')),
+            viewer::InputOutcome::Redraw
+        );
+
+        let mut modal_frames = Vec::new();
+        for &(w, h) in &[(79, 24), (80, 24), (120, 32), (170, 36)] {
+            viewer.resize(w, h);
+            let plain = viewer::test_ansi::strip_ansi(&viewer.render_frame());
+            modal_frames.push((w, h, plain));
+        }
+
+        // Narrower widths (74..=78) cleanly fall back to single-column Navigation + Color Legend
+        // without clipping right-column entries or inserting an extra blank row.
+        for &(w, h) in &[(60, 24), (74, 24), (78, 24)] {
+            viewer.resize(w, h);
+            let plain = viewer::test_ansi::strip_ansi(&viewer.render_frame());
+            assert!(
+                plain.contains("NAVIGATION"),
+                "missing NAVIGATION at {w}x{h}"
+            );
+            assert!(
+                !plain.contains("SEARCH, VIEW & ACTIONS"),
+                "unexpected clipped two-column layout at {w}x{h}"
+            );
+            assert!(
+                plain.contains("COLOR LEGEND"),
+                "missing COLOR LEGEND at {w}x{h}"
+            );
+            for entry in viewer::KEYBINDINGS
+                .iter()
+                .filter(|k| k.section == viewer::KeybindingSection::Navigation)
+            {
+                assert!(
+                    plain.contains(entry.modal_keys) && plain.contains(entry.modal_desc),
+                    "single-column modal at {w}x{h} missing nav entry: {} -> {}",
+                    entry.modal_keys,
+                    entry.modal_desc
+                );
+            }
+        }
+
+        // Every documented keybinding in the shared table must appear unclipped in both
+        // CLI usage and the interactive Viewer help modal across standard and wide viewports.
+        for entry in viewer::KEYBINDINGS {
+            assert!(
+                usage.contains(entry.cli_keys) && usage.contains(entry.cli_desc),
+                "CLI usage missing keybinding: {} -> {}",
+                entry.cli_keys,
+                entry.cli_desc
+            );
+            for (w, h, modal) in &modal_frames {
+                assert!(
+                    modal.contains(entry.modal_keys) && modal.contains(entry.modal_desc),
+                    "Help modal at {w}x{h} missing/clipped keybinding: {} -> {}",
+                    entry.modal_keys,
+                    entry.modal_desc
+                );
+            }
+        }
+
+        // Explicit parity check for previously-drifted shortcuts across both surfaces.
+        for required in [
+            "Tab",
+            "Shift+Tab",
+            "Home",
+            "End",
+            "diff map",
+            "] / [",
+            "Ctrl+C",
+            "Clear search",
+            "Ctrl+F",
+            "Ctrl+G",
+            "Ctrl+U/D",
+        ] {
+            assert!(usage.contains(required), "CLI usage missing {required:?}");
+            for (w, h, modal) in &modal_frames {
+                assert!(
+                    modal.contains(required),
+                    "Help modal at {w}x{h} missing {required:?}"
+                );
+            }
+        }
+    }
 }
