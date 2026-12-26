@@ -8,7 +8,10 @@ use super::canvas::{
     FG_BORDER_ACCENT, FG_BORDER_EMERALD, FG_BORDER_ROSE, FG_DARK, FG_DIM, FG_GREEN, FG_LEFT,
     FG_MOD, FG_MUTED, FG_PRIMARY, FG_RIGHT, FG_SKY, FG_VIOLET, FG_WHITE, Span, Style, spans_width,
 };
-use super::layout::{Layout, Rect};
+use super::layout::{
+    INSPECTOR_TITLE_LEFT, INSPECTOR_TITLE_SEP, InspectorTitleMode, Layout, PaneLayout, Rect,
+    SEARCH_BRAND_LABEL, SearchBarLayout, SummaryBarText,
+};
 use super::{DisplayRow, Endianness, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
@@ -23,20 +26,20 @@ pub(super) fn render_frame(viewer: &Viewer) -> String {
     let mut canvas = Canvas::new(layout.width, layout.height, BG_CANVAS);
     let insp = viewer.diff().inspect(viewer.cursor());
 
-    if !layout.summary.is_empty() {
-        paint_summary_card(&mut canvas, viewer, &layout, &insp);
+    if !layout.summary.outer.is_empty() {
+        paint_summary_card(&mut canvas, viewer, layout, &insp);
     }
-    if !layout.left_pane.is_empty() {
-        paint_dual_panes(&mut canvas, viewer, &layout);
+    if !layout.left_pane.outer.is_empty() {
+        paint_dual_panes(&mut canvas, viewer, layout);
     }
-    if !layout.inspector.is_empty() {
-        paint_inspector_card(&mut canvas, viewer, &layout, &insp);
+    if !layout.inspector.outer.is_empty() {
+        paint_inspector_card(&mut canvas, viewer, layout, &insp);
     }
     if !layout.status.is_empty() {
-        paint_status_bar(&mut canvas, viewer, &layout);
+        paint_status_bar(&mut canvas, viewer, layout);
     }
     if matches!(viewer.overlay(), Overlay::Help) {
-        paint_help_modal(&mut canvas, &layout);
+        paint_help_modal(&mut canvas, layout);
     }
 
     canvas.into_frame()
@@ -262,7 +265,7 @@ fn paint_summary_card(
     };
 
     canvas.draw_box(
-        layout.summary,
+        layout.summary.outer,
         &BoxSpec {
             title_left,
             title_right,
@@ -274,51 +277,39 @@ fn paint_summary_card(
         },
     );
 
-    let inner = layout.summary.inner();
+    let bar = layout.summary;
+    let inner = bar.inner;
     if inner.is_empty() {
         return;
     }
 
-    let sep = if layout.wide_summary_sep { "  " } else { " " };
-    let pct_str = format!(" {:.1}%", diff.identical_pct);
-    let changed_str = format!("{}B Δ", diff.total_changed_bytes);
-    let mod_str = format!("MOD:{}", diff.counts.modified);
-    let str_str = format!("STR:{}", diff.counts.string);
-    let add_str = format!("ADD:{}", diff.counts.added);
-    let del_str = format!("DEL:{}", diff.counts.deleted);
-
-    let left_spans = [Span::bold(&pct_str, FG_SKY)];
+    let text = SummaryBarText::from_diff(diff);
+    let sep = bar.sep();
+    let left_spans = [Span::bold(&text.pct, FG_SKY)];
     let right_spans = [
-        Span::new(&changed_str, FG_MOD),
+        Span::new(&text.changed, FG_MOD),
         Span::new(sep, FG_PRIMARY),
         Span::new("│", FG_BORDER),
         Span::new(sep, FG_PRIMARY),
-        Span::new(&mod_str, FG_MOD),
+        Span::new(&text.modified, FG_MOD),
         Span::new(sep, FG_PRIMARY),
-        Span::new(&str_str, FG_SKY),
+        Span::new(&text.string, FG_SKY),
         Span::new(sep, FG_PRIMARY),
-        Span::new(&add_str, FG_GREEN),
+        Span::new(&text.added, FG_GREEN),
         Span::new(sep, FG_PRIMARY),
-        Span::new(&del_str, FG_LEFT),
+        Span::new(&text.deleted, FG_LEFT),
         Span::new(" ", FG_PRIMARY),
     ];
+    debug_assert_eq!(spans_width(&left_spans), bar.left_w);
+    debug_assert_eq!(spans_width(&right_spans), bar.right_w);
 
-    let fixed_w = spans_width(&left_spans) + spans_width(&right_spans);
-    let bar_w = inner.w.saturating_sub(fixed_w + 2);
     let y = inner.y;
-    let surface_style = Style::new(FG_PRIMARY, BG_SURFACE);
+    canvas.put_spans(inner.x, y, inner.right(), &left_spans, BG_SURFACE);
 
-    let mut x = canvas.put_spans(inner.x, y, inner.right(), &left_spans, BG_SURFACE);
-    x = canvas.put_str(x, y, inner.right(), " ", surface_style);
-
-    if bar_w > 0 {
+    if !bar.minimap.is_empty() {
         let max_len = diff.max_len();
-        let buckets = diff.diff_minimap(bar_w);
-        let cursor_bucket = if max_len > 0 {
-            (((viewer.cursor() as u128 * bar_w as u128) / max_len as u128) as usize).min(bar_w - 1)
-        } else {
-            usize::MAX
-        };
+        let buckets = diff.diff_minimap(bar.minimap.w);
+        let cursor_bucket = bar.minimap_cursor_bucket(viewer.cursor(), max_len);
         let identical_style = Style::new(FG_RIGHT, BG_SURFACE);
         let empty_style = Style::new(FG_DIM, BG_SURFACE);
         let cursor_diff_style = Style::new(FG_WHITE, BG_SURFACE).bold();
@@ -326,10 +317,11 @@ fn paint_summary_card(
         let is_identical = diff.hunk_count() == 0;
 
         for (i, &bucket) in buckets.iter().enumerate() {
-            if x >= inner.right() {
+            let x = bar.minimap.x + i;
+            if x >= bar.minimap.right() {
                 break;
             }
-            let (ch, style) = if i == cursor_bucket {
+            let (ch, style) = if cursor_bucket == Some(i) {
                 if bucket.is_some() {
                     ('█', cursor_diff_style)
                 } else {
@@ -342,36 +334,33 @@ fn paint_summary_card(
             } else {
                 ('░', empty_style)
             };
-            canvas.set(x, y, ch, style);
-            x += 1;
+            canvas.set(x, bar.minimap.y, ch, style);
         }
-        x = canvas.put_str(x, y, inner.right(), " ", surface_style);
     }
 
-    canvas.put_spans(x, y, inner.right(), &right_spans, BG_SURFACE);
+    canvas.put_spans(bar.right_x, y, inner.right(), &right_spans, BG_SURFACE);
 }
 
-fn paint_hex_header(canvas: &mut Canvas, inner: Rect, layout: &Layout) {
-    if inner.is_empty() {
+fn paint_hex_header(canvas: &mut Canvas, pane: PaneLayout) {
+    if pane.inner.is_empty() {
         return;
     }
-    let y = inner.y;
+    let y = pane.header_y();
+    let limit = pane.inner.right();
     let style = Style::new(FG_MUTED, BG_SURFACE);
-    let cols = if layout.stride == 16 {
-        " 00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"
+    let cols = if pane.stride == 16 {
+        "00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"
     } else {
-        " 00 01 02 03 04 05 06 07"
+        "00 01 02 03 04 05 06 07"
     };
-    let mut x = inner.x + layout.pad + layout.offset_digits;
-    x = canvas.put_str(x, y, inner.right(), cols, style);
-    x += layout.asc_sep;
-    canvas.put_str(x, y, inner.right(), "ASCII", style);
+    canvas.put_str(pane.hex_x, y, limit, cols, style);
+    canvas.put_str(pane.ascii_x, y, limit, "ASCII", style);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_hex_row(
     canvas: &mut Canvas,
-    inner: Rect,
+    pane: PaneLayout,
     y: usize,
     viewer: &Viewer,
     layout: &Layout,
@@ -381,6 +370,7 @@ fn paint_hex_row(
     cursor_in_row: bool,
     active_match_idx: Option<usize>,
 ) {
+    let inner = pane.inner;
     let diff = viewer.diff();
     let cursor = viewer.cursor();
     let search = viewer.search();
@@ -412,7 +402,7 @@ fn paint_hex_row(
 
     let limit = inner.right();
     canvas.put_hex_u32(
-        inner.x + layout.pad,
+        pane.offset_x,
         y,
         limit,
         base,
@@ -420,8 +410,8 @@ fn paint_hex_row(
         off_style,
     );
 
-    for i in 0..layout.stride {
-        let x = layout.hex_byte_x(inner, i);
+    for i in 0..pane.stride {
+        let x = pane.hex_byte_x(i);
         if x >= limit {
             break;
         }
@@ -450,8 +440,8 @@ fn paint_hex_row(
         }
     }
 
-    for i in 0..layout.stride {
-        let x = layout.ascii_byte_x(inner, i);
+    for i in 0..pane.stride {
+        let x = pane.ascii_byte_x(i);
         if x >= limit {
             break;
         }
@@ -471,7 +461,10 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let scroll_row = viewer.scroll_row();
     let max_len = diff.max_len();
 
-    let inner_w = layout.left_pane.w.saturating_sub(2);
+    let left_pane = layout.left_pane;
+    let right_pane = layout.right_pane;
+    let gutter = layout.gutter;
+    let inner_w = left_pane.outer.w.saturating_sub(2);
     let left_size_str = format!("{}B", diff.left.bytes.len());
     let right_size_str = format!("{}B", diff.right.bytes.len());
     let left_name_max = inner_w
@@ -511,7 +504,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let sb = Some((sb_total_rows, layout.body_rows, scroll_row));
 
     canvas.draw_box(
-        layout.left_pane,
+        left_pane.outer,
         &BoxSpec {
             title_left: &[Span::bold(&left_title, FG_LEFT)],
             title_right: &[Span::new(&left_size_str, FG_MUTED)],
@@ -524,7 +517,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     );
 
     canvas.draw_box(
-        layout.right_pane,
+        right_pane.outer,
         &BoxSpec {
             title_left: &[Span::bold(&right_title, FG_RIGHT)],
             title_right: &[Span::new(&right_size_str, FG_MUTED)],
@@ -536,24 +529,18 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
         },
     );
 
-    let gutter_x = layout.gutter.x + usize::from(layout.wide_gutter);
-    if let Some((swap_x, swap_y)) = layout.swap_indicator_pos() {
+    if let Some((swap_x, swap_y)) = gutter.swap_icon {
         canvas.set(swap_x, swap_y, '⇄', Style::new(FG_SKY, BG_CANVAS));
     }
-    if !layout.gutter.is_empty() && layout.gutter.h >= 2 {
-        canvas.set(
-            gutter_x,
-            layout.gutter.y + 1,
-            '│',
-            Style::new(FG_MUTED, BG_CANVAS),
-        );
+    if let Some((div_x, div_y)) = gutter.header_divider {
+        canvas.set(div_x, div_y, '│', Style::new(FG_MUTED, BG_CANVAS));
     }
 
-    let left_inner = layout.left_pane.inner();
-    let right_inner = layout.right_pane.inner();
+    let left_inner = left_pane.inner;
+    let right_inner = right_pane.inner;
 
-    paint_hex_header(canvas, left_inner, layout);
-    paint_hex_header(canvas, right_inner, layout);
+    paint_hex_header(canvas, left_pane);
+    paint_hex_header(canvas, right_pane);
 
     let dim_surface = Style::new(FG_DIM, BG_SURFACE);
     let dim_gutter = Style::new(FG_DIM, BG_CANVAS);
@@ -561,13 +548,13 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
 
     for r in 0..layout.body_rows {
         let row_idx = scroll_row + r;
-        let y = layout.gutter.y + 2 + r;
+        let y = layout.data_row_y(r);
 
         if max_len == 0 {
             let label = if r == 0 { "<empty>" } else { "~" };
             if !left_inner.is_empty() {
                 canvas.put_str(
-                    left_inner.x + layout.pad,
+                    left_pane.offset_x,
                     y,
                     left_inner.right(),
                     label,
@@ -576,15 +563,15 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             }
             if !right_inner.is_empty() {
                 canvas.put_str(
-                    right_inner.x + layout.pad,
+                    right_pane.offset_x,
                     y,
                     right_inner.right(),
                     label,
                     dim_surface,
                 );
             }
-            if !layout.gutter.is_empty() {
-                canvas.set(gutter_x, y, '·', dim_gutter);
+            if !gutter.outer.is_empty() {
+                canvas.set(gutter.center_x, y, '·', dim_gutter);
             }
             continue;
         }
@@ -598,7 +585,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                 };
                 if !left_inner.is_empty() {
                     canvas.put_str(
-                        left_inner.x + layout.pad,
+                        left_pane.offset_x,
                         y,
                         left_inner.right(),
                         label,
@@ -607,15 +594,15 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                 }
                 if !right_inner.is_empty() {
                     canvas.put_str(
-                        right_inner.x + layout.pad,
+                        right_pane.offset_x,
                         y,
                         right_inner.right(),
                         label,
                         dim_surface,
                     );
                 }
-                if !layout.gutter.is_empty() {
-                    canvas.set(gutter_x, y, '·', dim_gutter);
+                if !gutter.outer.is_empty() {
+                    canvas.set(gutter.center_x, y, '·', dim_gutter);
                 }
                 continue;
             }
@@ -641,32 +628,26 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                             BG_SURFACE,
                         );
                     }
-                    if !layout.gutter.is_empty() {
-                        canvas.set(gutter_x, y, '⋮', dim_gutter);
+                    if !gutter.outer.is_empty() {
+                        canvas.set(gutter.center_x, y, '⋮', dim_gutter);
                     }
                     continue;
                 }
                 None => {
                     if !left_inner.is_empty() {
-                        canvas.put_str(
-                            left_inner.x + layout.pad,
-                            y,
-                            left_inner.right(),
-                            "~",
-                            dim_surface,
-                        );
+                        canvas.put_str(left_pane.offset_x, y, left_inner.right(), "~", dim_surface);
                     }
                     if !right_inner.is_empty() {
                         canvas.put_str(
-                            right_inner.x + layout.pad,
+                            right_pane.offset_x,
                             y,
                             right_inner.right(),
                             "~",
                             dim_surface,
                         );
                     }
-                    if !layout.gutter.is_empty() {
-                        canvas.set(gutter_x, y, '·', dim_gutter);
+                    if !gutter.outer.is_empty() {
+                        canvas.set(gutter.center_x, y, '·', dim_gutter);
                     }
                     continue;
                 }
@@ -674,25 +655,19 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
         } else {
             if row_idx >= layout.total_rows {
                 if !left_inner.is_empty() {
-                    canvas.put_str(
-                        left_inner.x + layout.pad,
-                        y,
-                        left_inner.right(),
-                        "~",
-                        dim_surface,
-                    );
+                    canvas.put_str(left_pane.offset_x, y, left_inner.right(), "~", dim_surface);
                 }
                 if !right_inner.is_empty() {
                     canvas.put_str(
-                        right_inner.x + layout.pad,
+                        right_pane.offset_x,
                         y,
                         right_inner.right(),
                         "~",
                         dim_surface,
                     );
                 }
-                if !layout.gutter.is_empty() {
-                    canvas.set(gutter_x, y, '·', dim_gutter);
+                if !gutter.outer.is_empty() {
+                    canvas.set(gutter.center_x, y, '·', dim_gutter);
                 }
                 continue;
             }
@@ -707,7 +682,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             if base < diff.left.bytes.len() {
                 paint_hex_row(
                     canvas,
-                    left_inner,
+                    left_pane,
                     y,
                     viewer,
                     layout,
@@ -724,7 +699,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                     "<EOF>"
                 };
                 canvas.put_str(
-                    left_inner.x + layout.pad,
+                    left_pane.offset_x,
                     y,
                     left_inner.right(),
                     placeholder,
@@ -737,7 +712,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             if base < diff.right.bytes.len() {
                 paint_hex_row(
                     canvas,
-                    right_inner,
+                    right_pane,
                     y,
                     viewer,
                     layout,
@@ -754,7 +729,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
                     "<EOF>"
                 };
                 canvas.put_str(
-                    right_inner.x + layout.pad,
+                    right_pane.offset_x,
                     y,
                     right_inner.right(),
                     placeholder,
@@ -763,7 +738,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             }
         }
 
-        if !layout.gutter.is_empty() {
+        if !gutter.outer.is_empty() {
             let (g_ch, g_style) = if cursor_in_row && row_diff {
                 ('≠', Style::new(FG_MOD, BG_CANVAS).bold())
             } else if cursor_in_row {
@@ -773,7 +748,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             } else {
                 ('·', dim_gutter)
             };
-            canvas.set(gutter_x, y, g_ch, g_style);
+            canvas.set(gutter.center_x, y, g_ch, g_style);
         }
     }
 }
@@ -790,16 +765,17 @@ fn paint_inspector_card(
     let endian = viewer.endianness();
     let endian_suffix = endian.suffix();
     let endian_badge = endian.badge();
+    let inspector = layout.inspector;
 
     let l_txt = insp.left.map_or("--".to_string(), |b| {
-        if layout.wide_inspector_bits {
+        if inspector.wide_bits {
             format!("0x{b:02X} ({b:08b} '{}')", ascii_char(b))
         } else {
             format!("0x{b:02X} '{}'", ascii_char(b))
         }
     });
     let r_txt = insp.right.map_or("--".to_string(), |b| {
-        if layout.wide_inspector_bits {
+        if inspector.wide_bits {
             format!("0x{b:02X} ({b:08b} '{}')", ascii_char(b))
         } else {
             format!("0x{b:02X} '{}'", ascii_char(b))
@@ -838,28 +814,23 @@ fn paint_inspector_card(
             .unwrap_or_else(|| "Equal region".to_string())
     };
 
-    let title_left = [Span::bold("CURSOR INSPECTOR", FG_SKY)];
+    let title_left = [Span::bold(INSPECTOR_TITLE_LEFT, FG_SKY)];
     let endian_span = Span::bold(endian_badge, FG_SKY).with_bg(BG_ELEVATED);
     let full_title_right = [
         Span::new(&hunk_info, FG_VIOLET),
-        Span::new(" · ", FG_MUTED),
+        Span::new(INSPECTOR_TITLE_SEP, FG_MUTED),
         endian_span,
     ];
     let compact_title_right = [endian_span];
 
-    let border_inner_w = layout.inspector.w.saturating_sub(2);
-    let left_title_w = spans_width(&title_left) + 3;
-    let title_right: &[Span<'_>] =
-        if left_title_w + spans_width(&full_title_right) + 3 <= border_inner_w {
-            &full_title_right
-        } else if left_title_w + spans_width(&compact_title_right) + 3 <= border_inner_w {
-            &compact_title_right
-        } else {
-            &[]
-        };
+    let title_right: &[Span<'_>] = match inspector.title_mode(hunk_info.chars().count()) {
+        InspectorTitleMode::Full => &full_title_right,
+        InspectorTitleMode::Compact => &compact_title_right,
+        InspectorTitleMode::None => &[],
+    };
 
     canvas.draw_box(
-        layout.inspector,
+        inspector.outer,
         &BoxSpec {
             title_left: &title_left,
             title_right,
@@ -871,7 +842,7 @@ fn paint_inspector_card(
         },
     );
 
-    let inner = layout.inspector.inner();
+    let inner = inspector.inner;
     if inner.is_empty() {
         return;
     }
@@ -892,13 +863,13 @@ fn paint_inspector_card(
     let dec_label = format!(" ({off})");
     let left_label = format!("L:{l_txt}");
     let right_label = format!("R:{r_txt}");
-    let int_label = if layout.show_inspector_u32 {
+    let int_label = if inspector.show_u32 {
         format!("{u16_info} · {u32_info}")
     } else {
         u16_info
     };
 
-    if layout.show_inspector_u32 {
+    if inspector.show_u32 {
         let mut spans = vec![
             Span::bold(&off_label, FG_SKY),
             Span::new(&dec_label, FG_MUTED),
@@ -932,7 +903,7 @@ fn paint_inspector_card(
             }
         });
 
-        if layout.wide_inspector_extra {
+        if inspector.wide_extra {
             if let Some(x) = insp.xor.filter(|&x| x != 0) {
                 // " │ Δ " (5) + 8 bit cells = 13 cols
                 if spans_width(&spans) + 13 + 2 <= inner.w {
@@ -1029,23 +1000,53 @@ fn format_match_counter(viewer: &Viewer) -> (String, Color, bool) {
     }
 }
 
-fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize, status: Rect) {
+fn paint_search_pills(
+    canvas: &mut Canvas,
+    bar: SearchBarLayout,
+    scope: SearchScope,
+    mode: SearchMode,
+) {
+    if !bar.brand.is_empty() {
+        canvas.put_str(
+            bar.brand.x,
+            bar.brand.y,
+            bar.brand.right(),
+            SEARCH_BRAND_LABEL,
+            Style::new(FG_WHITE, BG_BRAND_PILL).bold(),
+        );
+    }
+    if !bar.scope_pill.is_empty() {
+        let scope_text = format!("[{}]", scope.label());
+        canvas.put_str(
+            bar.scope_pill.x,
+            bar.scope_pill.y,
+            bar.scope_pill.right(),
+            &scope_text,
+            Style::new(scope_color(scope), BG_ELEVATED).bold(),
+        );
+    }
+    if !bar.mode_pill.is_empty() {
+        let mode_text = format!("[{}]", mode.label());
+        canvas.put_str(
+            bar.mode_pill.x,
+            bar.mode_pill.y,
+            bar.mode_pill.right(),
+            &mode_text,
+            Style::new(mode_color(mode), BG_ELEVATED).bold(),
+        );
+    }
+}
+
+fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize, layout: &Layout) {
+    let status = layout.status;
     let search = viewer.search();
     canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
 
     let y = status.y;
     let right = status.right();
-    let scope_text = format!("[{}]", search.scope.label());
-    let mode_text = format!("[{}]", search.mode.label());
-    let prefix = [
-        Span::bold(" FIND ", FG_WHITE).with_bg(BG_BRAND_PILL),
-        Span::new(" ", FG_PRIMARY),
-        Span::bold(&scope_text, scope_color(search.scope)).with_bg(BG_ELEVATED),
-        Span::new(" ", FG_PRIMARY),
-        Span::bold(&mode_text, mode_color(search.mode)).with_bg(BG_ELEVATED),
-        Span::new(" ", FG_PRIMARY),
-    ];
-    let input_x = canvas.put_spans(status.x, y, right, &prefix, BG_STATUS_BAR);
+    let bar = layout.search_bar(search.scope, search.mode);
+    paint_search_pills(canvas, bar, search.scope, search.mode);
+    let input_x = bar.edit_input_x;
     if input_x >= right {
         return;
     }
@@ -1126,33 +1127,33 @@ fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize,
     }
 }
 
-fn paint_active_search_bar(canvas: &mut Canvas, viewer: &Viewer, status: Rect) {
+fn paint_active_search_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+    let status = layout.status;
     let search = viewer.search();
     canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
 
     let y = status.y;
     let right = status.right();
-    let scope_text = format!("[{}]", search.scope.label());
-    let mode_text = format!("[{}]", search.mode.label());
+    let bar = layout.search_bar(search.scope, search.mode);
+    paint_search_pills(canvas, bar, search.scope, search.mode);
+    canvas.put_str(
+        bar.committed_prefix_x,
+        y,
+        right,
+        " /",
+        Style::new(FG_MUTED, BG_STATUS_BAR),
+    );
+    let query_x = bar.committed_query_x;
+    if query_x >= right {
+        return;
+    }
+
     let (counter_text, counter_fg, counter_bold) = format_match_counter(viewer);
     let counter_span = if counter_bold {
         Span::bold(&counter_text, counter_fg)
     } else {
         Span::new(&counter_text, counter_fg)
     };
-
-    let prefix = [
-        Span::bold(" FIND ", FG_WHITE).with_bg(BG_BRAND_PILL),
-        Span::new(" ", FG_PRIMARY),
-        Span::bold(&scope_text, scope_color(search.scope)).with_bg(BG_ELEVATED),
-        Span::new(" ", FG_PRIMARY),
-        Span::bold(&mode_text, mode_color(search.mode)).with_bg(BG_ELEVATED),
-        Span::new(" /", FG_MUTED),
-    ];
-    let query_x = canvas.put_spans(status.x, y, right, &prefix, BG_STATUS_BAR);
-    if query_x >= right {
-        return;
-    }
 
     let full_hint = "  [/] match · / new · Esc clear ";
     let compact_hint = "  [/] · Esc ";
@@ -1311,13 +1312,13 @@ fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             return;
         }
         Overlay::SearchEdit(edit) => {
-            paint_search_edit_bar(canvas, viewer, edit.input_pos, layout.status);
+            paint_search_edit_bar(canvas, viewer, edit.input_pos, layout);
             return;
         }
         Overlay::None | Overlay::Help => {}
     }
     if viewer.search().active {
-        paint_active_search_bar(canvas, viewer, layout.status);
+        paint_active_search_bar(canvas, viewer, layout);
         return;
     }
 

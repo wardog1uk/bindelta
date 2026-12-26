@@ -4,7 +4,7 @@ mod render;
 
 use crate::diff::{DiffReport, SearchMatch, SearchScope, parse_hex_pattern};
 
-use self::layout::{Layout, search_mode_pill_x, search_scope_pill_x};
+use self::layout::{ChromeContext, HitTarget, Layout, PaneSide};
 
 const MOUSE_SCROLL_ROWS: isize = 3;
 
@@ -390,10 +390,9 @@ impl SearchState {
 #[derive(Debug, Clone)]
 pub struct Viewer {
     diff: DiffReport,
+    layout: Layout,
     cursor: usize,
     scroll_row: usize,
-    width: usize,
-    height: usize,
     overlay: Overlay,
     search: SearchState,
     endianness: Endianness,
@@ -407,12 +406,12 @@ impl Viewer {
     /// the first hunk (or `0` when identical/empty) and clamping scroll immediately.
     pub fn new(diff: DiffReport, width: usize, height: usize) -> Self {
         let cursor = diff.first_hunk_start().unwrap_or(0);
+        let layout = Layout::compute(&diff, width, height);
         let mut viewer = Self {
             diff,
+            layout,
             cursor,
             scroll_row: 0,
-            width,
-            height,
             overlay: Overlay::None,
             search: SearchState::default(),
             endianness: Endianness::default(),
@@ -431,7 +430,7 @@ impl Viewer {
 
     /// Current viewport dimensions `(width, height)`.
     pub fn size(&self) -> (usize, usize) {
-        (self.width, self.height)
+        (self.layout.width, self.layout.height)
     }
 
     /// Deliver a normalized keyboard event to the viewer, applying modal precedence
@@ -477,11 +476,10 @@ impl Viewer {
     /// Ignores zero-width or zero-height transient sizes and returns `true` only when
     /// dimensions actually changed.
     pub fn resize(&mut self, width: usize, height: usize) -> bool {
-        if width == 0 || height == 0 || (width, height) == (self.width, self.height) {
+        if width == 0 || height == 0 || (width, height) == self.size() {
             return false;
         }
-        self.width = width;
-        self.height = height;
+        self.layout = Layout::compute(&self.diff, width, height);
         if self.diff_only {
             self.rebuild_diff_display_rows();
             self.snap_cursor_to_diff_row();
@@ -609,6 +607,7 @@ impl Viewer {
 
     fn swap_sides(&mut self) -> bool {
         self.diff.swap_sides();
+        self.refresh_layout();
         if self.search.active {
             self.search.scope = self.search.scope.swap();
             for m in &mut self.search.matches {
@@ -888,7 +887,7 @@ impl Viewer {
 
     fn navigate(&mut self, command: Navigation) -> bool {
         let prev = (self.cursor, self.scroll_row, self.diff_only);
-        let layout = self.layout();
+        let layout = self.layout;
 
         if self.diff_only {
             self.navigate_diff_only(command, &layout);
@@ -975,89 +974,65 @@ impl Viewer {
             return true;
         }
 
-        let layout = self.layout();
-        if !matches!(self.overlay, Overlay::Goto(_))
-            && self.search.active
-            && layout.status.contains(col, row)
-        {
-            let origin = match &self.overlay {
-                Overlay::SearchEdit(prompt) => Some(prompt.origin),
-                _ => None,
-            };
-            if let Some((start, end)) = search_scope_pill_x(layout.status, self.search.scope)
-                && col >= start
-                && col < end
-            {
+        let origin = match &self.overlay {
+            Overlay::SearchEdit(prompt) => Some(prompt.origin),
+            _ => None,
+        };
+        let ctx = ChromeContext {
+            max_len: self.diff.max_len(),
+            search_bar: (!matches!(self.overlay, Overlay::Goto(_)) && self.search.active)
+                .then_some((self.search.scope, self.search.mode)),
+        };
+
+        match self.layout.hit_test(col, row, ctx) {
+            Some(HitTarget::SearchScopePill) => {
                 self.search.scope = self.search.scope.next();
                 self.refresh_search_matches(origin);
-                return true;
+                true
             }
-            if let Some((start, end)) = search_mode_pill_x(layout.status, self.search.scope)
-                && col >= start
-                && col < end
-            {
+            Some(HitTarget::SearchModePill) => {
                 self.search.mode = self.search.mode.toggle();
                 self.refresh_search_matches(origin);
-                return true;
+                true
             }
+            Some(HitTarget::SummaryMinimap { offset }) => {
+                let prev = (self.cursor, self.diff_only);
+                self.jump_cursor_to(offset);
+                (self.cursor, self.diff_only) != prev
+            }
+            Some(HitTarget::InspectorEndianBadge) => self.toggle_endianness(),
+            Some(HitTarget::SwapSides) => self.swap_sides(),
+            Some(HitTarget::PaneByte {
+                side,
+                vis_row,
+                byte_col,
+            }) => {
+                let Some(offset) = self.resolve_pane_byte(side, vis_row, byte_col) else {
+                    return false;
+                };
+                if offset == self.cursor {
+                    return false;
+                }
+                self.cursor = offset;
+                self.clamp_scroll();
+                true
+            }
+            None => false,
         }
-
-        // Spatial diff minimap click-to-jump inside the Summary card body.
-        let summary_inner = layout.summary.inner();
-        if !summary_inner.is_empty()
-            && row == summary_inner.y
-            && self.diff.max_len() > 0
-            && let Some((start, end)) = layout.summary_minimap_x(&self.diff)
-            && col >= start
-            && col < end
-        {
-            let bar_w = end - start;
-            let max_len = self.diff.max_len();
-            let off = ((((col - start) as u128 * 2 + 1) * max_len as u128) / (bar_w as u128 * 2))
-                as usize;
-            let target = off.min(max_len - 1);
-            let prev = (self.cursor, self.diff_only);
-            self.jump_cursor_to(target);
-            return (self.cursor, self.diff_only) != prev;
-        }
-
-        if layout.is_endian_badge_hit(col, row) {
-            return self.toggle_endianness();
-        }
-
-        if layout.is_swap_hit(col, row) {
-            return self.swap_sides();
-        }
-
-        let Some(offset) = self.byte_offset_at(col, row) else {
-            return false;
-        };
-        if offset == self.cursor {
-            return false;
-        }
-        self.cursor = offset;
-        self.clamp_scroll();
-        true
     }
 
-    /// Resolve a 0-based viewport cell `(col, row)` to its byte offset if it lies on
-    /// a rendered hex or ASCII byte in either pane.
-    fn byte_offset_at(&self, col: usize, row: usize) -> Option<usize> {
-        let layout = self.layout();
-        if layout.body_rows == 0 || self.diff.max_len() == 0 {
+    /// Resolve a pane byte cell `(side, vis_row, byte_col)` to its file byte offset,
+    /// accounting for diff-only folding and per-side EOF boundaries.
+    fn resolve_pane_byte(&self, side: PaneSide, vis_row: usize, byte_col: usize) -> Option<usize> {
+        if self.layout.body_rows == 0 || self.diff.max_len() == 0 {
             return None;
         }
 
-        let (pane, bytes_len) = if layout.left_pane.contains(col, row) {
-            (layout.left_pane, self.diff.left.bytes.len())
-        } else if layout.right_pane.contains(col, row) {
-            (layout.right_pane, self.diff.right.bytes.len())
-        } else {
-            return None;
+        let bytes_len = match side {
+            PaneSide::Left => self.diff.left.bytes.len(),
+            PaneSide::Right => self.diff.right.bytes.len(),
         };
 
-        let vis_row = layout.data_row_at_y(pane, row)?;
-        let byte_col = layout.byte_col_at_x(pane.inner(), col)?;
         let file_row = if self.diff_only {
             match self.diff_display_rows.get(self.scroll_row + vis_row)? {
                 DisplayRow::Data(file_row) => *file_row,
@@ -1066,10 +1041,19 @@ impl Viewer {
         } else {
             self.scroll_row + vis_row
         };
-        let offset = file_row.checked_mul(layout.stride)?.checked_add(byte_col)?;
+        let offset = file_row
+            .checked_mul(self.layout.stride)?
+            .checked_add(byte_col)?;
         (offset < bytes_len).then_some(offset)
     }
 
+    /// Resolve a 0-based viewport cell `(col, row)` to its byte offset if it lies on
+    /// a rendered hex or ASCII byte in either pane.
+    #[cfg(test)]
+    fn byte_offset_at(&self, col: usize, row: usize) -> Option<usize> {
+        let (side, vis_row, byte_col) = self.layout.pane_byte_at(col, row)?;
+        self.resolve_pane_byte(side, vis_row, byte_col)
+    }
     fn diff(&self) -> &DiffReport {
         &self.diff
     }
@@ -1089,7 +1073,7 @@ impl Viewer {
     fn jump_cursor_to(&mut self, offset: usize) {
         self.cursor = offset.min(self.diff.max_len().saturating_sub(1));
         if self.diff_only {
-            let stride = self.layout().stride.max(1);
+            let stride = self.layout.stride.max(1);
             if self
                 .display_index_for_file_row(self.cursor / stride)
                 .is_none()
@@ -1194,13 +1178,17 @@ impl Viewer {
         self.clamp_scroll();
     }
 
-    fn layout(&self) -> Layout {
-        Layout::compute(self.diff.max_len(), self.width, self.height)
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn refresh_layout(&mut self) {
+        self.layout = Layout::compute(&self.diff, self.layout.width, self.layout.height);
     }
 
     fn rebuild_diff_display_rows(&mut self) {
-        let layout = self.layout();
-        let stride = layout.stride.max(1);
+        let stride = self.layout.stride.max(1);
+        let total_rows = self.layout.total_rows;
         if self.diff_display_stride == stride && !self.diff_display_rows.is_empty() {
             return;
         }
@@ -1225,10 +1213,10 @@ impl Viewer {
             self.diff_display_rows.push(DisplayRow::Data(file_row));
         }
         if let Some(&last) = diff_rows.last()
-            && last + 1 < layout.total_rows
+            && last + 1 < total_rows
         {
             self.diff_display_rows.push(DisplayRow::Fold {
-                skipped_rows: layout.total_rows - (last + 1),
+                skipped_rows: total_rows - (last + 1),
             });
         }
     }
@@ -1250,7 +1238,7 @@ impl Viewer {
     }
 
     fn snap_cursor_to_diff_row(&mut self) {
-        let stride = self.layout().stride.max(1);
+        let stride = self.layout.stride.max(1);
         let cur_file_row = self.cursor / stride;
         if self.display_index_for_file_row(cur_file_row).is_none()
             && let Some(target_row) = self.nearest_diff_file_row(cur_file_row)
@@ -1404,7 +1392,7 @@ impl Viewer {
     }
 
     fn clamp_scroll(&mut self) {
-        let layout = self.layout();
+        let layout = self.layout;
         if layout.body_rows == 0 || self.diff.max_len() == 0 {
             self.scroll_row = 0;
             return;
@@ -1936,14 +1924,14 @@ mod tests {
                 viewer.handle_mouse(MouseEvent::ScrollDown { col: 0, row: 0 }),
                 InputOutcome::Redraw
             );
-            let layout = viewer.layout();
+            let layout = *viewer.layout();
             let frame = strip_ansi(&viewer.render_frame());
             let grid: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
 
             for (pane, bytes) in [(layout.left_pane, &left), (layout.right_pane, &right)] {
-                let inner = pane.inner();
+                let inner = pane.inner;
                 for vis_row in 0..layout.body_rows {
-                    let y = inner.y + 1 + vis_row;
+                    let y = layout.data_row_y(vis_row);
                     let base = (viewer.scroll_row() + vis_row) * layout.stride;
                     if base >= bytes.len() {
                         continue;
@@ -1956,9 +1944,9 @@ mod tests {
                         }
                         let byte = bytes[expected_off];
                         let hex = format!("{byte:02X}");
-                        let hi_x = layout.hex_byte_x(inner, byte_col);
+                        let hi_x = pane.hex_byte_x(byte_col);
                         let lo_x = hi_x + 1;
-                        let asc_x = layout.ascii_byte_x(inner, byte_col);
+                        let asc_x = pane.ascii_byte_x(byte_col);
 
                         if hi_x < inner.right() {
                             assert_eq!(grid[y][hi_x], hex.chars().next().unwrap());
@@ -1988,14 +1976,14 @@ mod tests {
                     }
 
                     // Clicking inter-byte spaces, mid-gap, offset column, borders, and gutter yields None.
-                    assert_eq!(viewer.byte_offset_at(pane.x, y), None);
-                    assert_eq!(viewer.byte_offset_at(pane.right() - 1, y), None);
-                    assert_eq!(viewer.byte_offset_at(inner.x + layout.pad, y), None);
-                    let space_after_0 = layout.hex_byte_x(inner, 0) + 2;
+                    assert_eq!(viewer.byte_offset_at(pane.outer.x, y), None);
+                    assert_eq!(viewer.byte_offset_at(pane.outer.right() - 1, y), None);
+                    assert_eq!(viewer.byte_offset_at(pane.offset_x, y), None);
+                    let space_after_0 = pane.hex_byte_x(0) + 2;
                     assert_eq!(viewer.byte_offset_at(space_after_0, y), None);
                     if layout.stride == 16 {
-                        let mid_gap_1 = layout.hex_byte_x(inner, 7) + 2;
-                        let mid_gap_2 = layout.hex_byte_x(inner, 7) + 3;
+                        let mid_gap_1 = pane.hex_byte_x(7) + 2;
+                        let mid_gap_2 = pane.hex_byte_x(7) + 3;
                         assert_eq!(viewer.byte_offset_at(mid_gap_1, y), None);
                         assert_eq!(viewer.byte_offset_at(mid_gap_2, y), None);
                     }
@@ -2003,15 +1991,15 @@ mod tests {
 
                 // Header row, top border, and bottom border are not clickable bytes.
                 assert_eq!(
-                    viewer.byte_offset_at(layout.hex_byte_x(inner, 0), inner.y),
+                    viewer.byte_offset_at(pane.hex_byte_x(0), pane.header_y()),
                     None
                 );
                 assert_eq!(
-                    viewer.byte_offset_at(layout.hex_byte_x(inner, 0), pane.y),
+                    viewer.byte_offset_at(pane.hex_byte_x(0), pane.outer.y),
                     None
                 );
                 assert_eq!(
-                    viewer.byte_offset_at(layout.hex_byte_x(inner, 0), pane.bottom() - 1),
+                    viewer.byte_offset_at(pane.hex_byte_x(0), pane.outer.bottom() - 1),
                     None
                 );
             }
@@ -2020,7 +2008,7 @@ mod tests {
             let prev = viewer.cursor();
             assert_eq!(click_at(&mut viewer, 5, 0), InputOutcome::Unchanged);
             assert_eq!(
-                click_at(&mut viewer, layout.gutter.x, layout.gutter.y + 2),
+                click_at(&mut viewer, layout.gutter.outer.x, layout.data_row_y(0)),
                 InputOutcome::Unchanged
             );
             assert_eq!(click_at(&mut viewer, 5, h - 1), InputOutcome::Unchanged);
@@ -2040,44 +2028,44 @@ mod tests {
             FileData::from_bytes("long.bin", vec![0x42; 24]),
         );
         let mut viewer = Viewer::new(report, 160, 24);
-        let layout = viewer.layout();
+        let layout = *viewer.layout();
         assert_eq!(layout.stride, 16);
 
-        let left_inner = layout.left_pane.inner();
-        let right_inner = layout.right_pane.inner();
-        let row0_y = left_inner.y + 1;
-        let row1_y = left_inner.y + 2;
-        let row2_y = left_inner.y + 3; // '~' past max_len
+        let left_pane = layout.left_pane;
+        let right_pane = layout.right_pane;
+        let row0_y = layout.data_row_y(0);
+        let row1_y = layout.data_row_y(1);
+        let row2_y = layout.data_row_y(2); // '~' past max_len
 
         // Offset 12 exists in right pane (row 0, col 12) but is past EOF in left pane.
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(left_inner, 12), row0_y),
+            click_at(&mut viewer, left_pane.hex_byte_x(12), row0_y),
             InputOutcome::Unchanged
         );
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(right_inner, 12), row0_y),
+            click_at(&mut viewer, right_pane.hex_byte_x(12), row0_y),
             InputOutcome::Redraw
         );
         assert_eq!(viewer.cursor(), 12);
 
         // Offset 18 is on row 1 (<EOF> in left pane, present in right pane).
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(left_inner, 2), row1_y),
+            click_at(&mut viewer, left_pane.hex_byte_x(2), row1_y),
             InputOutcome::Unchanged
         );
         assert_eq!(
-            click_at(&mut viewer, layout.ascii_byte_x(right_inner, 2), row1_y),
+            click_at(&mut viewer, right_pane.ascii_byte_x(2), row1_y),
             InputOutcome::Redraw
         );
         assert_eq!(viewer.cursor(), 18);
 
         // Trailing '~' row and past-EOF slots in right pane are ignored.
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(right_inner, 10), row1_y),
+            click_at(&mut viewer, right_pane.hex_byte_x(10), row1_y),
             InputOutcome::Unchanged
         );
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(right_inner, 0), row2_y),
+            click_at(&mut viewer, right_pane.hex_byte_x(0), row2_y),
             InputOutcome::Unchanged
         );
 
@@ -2095,7 +2083,7 @@ mod tests {
     fn scroll_wheel_shifts_viewport_and_clamps_cursor_into_view() {
         let mut viewer = Viewer::new(sample_report(), 120, 20);
         // Cursor starts at offset 4 (row 0, col 4).
-        let layout = viewer.layout();
+        let layout = *viewer.layout();
         assert_eq!(viewer.cursor(), 4);
         assert_eq!(viewer.scroll_row(), 0);
 
@@ -2202,9 +2190,12 @@ mod tests {
         assert_eq!(viewer.cursor(), 240);
 
         // Clicking the scope badge in committed search bar cycles scope (RIGHT -> BOTH).
-        let layout = viewer.layout();
+        let scope_pill = viewer
+            .layout()
+            .search_bar(viewer.search().scope, viewer.search().mode)
+            .scope_pill;
         assert_eq!(
-            click_at(&mut viewer, layout.status.x + 8, layout.status.y),
+            click_at(&mut viewer, scope_pill.x + 1, scope_pill.y),
             InputOutcome::Redraw
         );
         assert!(strip_ansi(&viewer.render_frame()).contains("[BOTH]"));
@@ -2261,56 +2252,35 @@ mod tests {
         type_chars(&mut viewer, "cat");
         assert_eq!(viewer.cursor(), 2);
 
-        let layout = viewer.layout();
+        let layout = *viewer.layout();
         let frame = viewer.render_frame();
         let lines: Vec<&str> = frame.split('\n').collect();
-        let row_y = layout.left_pane.inner().y + 1;
+        let row_y = layout.data_row_y(0);
         let cells = parse_ansi_cells(lines[row_y]);
 
-        let left_inner = layout.left_pane.inner();
-        let right_inner = layout.right_pane.inner();
+        let left_pane = layout.left_pane;
+        let right_pane = layout.right_pane;
 
         // Active match at offset 2..5 exists only in LEFT pane:
         // byte 2 is cursor (diff -> BG_CURSOR_DIFF), byte 3 in left has BG_MATCH_ACTIVE,
         // byte 3 in right is NOT highlighted as a match.
-        assert_eq!(
-            cells[layout.hex_byte_x(left_inner, 2)].bg,
-            Some(BG_CURSOR_DIFF)
-        );
-        assert_eq!(
-            cells[layout.hex_byte_x(left_inner, 3)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_eq!(
-            cells[layout.ascii_byte_x(left_inner, 3)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_ne!(
-            cells[layout.hex_byte_x(right_inner, 3)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_ne!(cells[layout.hex_byte_x(right_inner, 3)].bg, Some(BG_MATCH));
+        assert_eq!(cells[left_pane.hex_byte_x(2)].bg, Some(BG_CURSOR_DIFF));
+        assert_eq!(cells[left_pane.hex_byte_x(3)].bg, Some(BG_MATCH_ACTIVE));
+        assert_eq!(cells[left_pane.ascii_byte_x(3)].bg, Some(BG_MATCH_ACTIVE));
+        assert_ne!(cells[right_pane.hex_byte_x(3)].bg, Some(BG_MATCH_ACTIVE));
+        assert_ne!(cells[right_pane.hex_byte_x(3)].bg, Some(BG_MATCH));
 
         // Second match at offset 10..13 exists in BOTH panes -> BG_MATCH in both panes.
-        assert_eq!(cells[layout.hex_byte_x(left_inner, 10)].bg, Some(BG_MATCH));
-        assert_eq!(cells[layout.hex_byte_x(right_inner, 10)].bg, Some(BG_MATCH));
+        assert_eq!(cells[left_pane.hex_byte_x(10)].bg, Some(BG_MATCH));
+        assert_eq!(cells[right_pane.hex_byte_x(10)].bg, Some(BG_MATCH));
 
         // Jump to second match (equal bytes) -> cursor gets BG_CURSOR_EQ, rest gets BG_MATCH_ACTIVE in both.
         assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 10);
         let cells2 = parse_ansi_cells(viewer.render_frame().split('\n').nth(row_y).unwrap());
-        assert_eq!(
-            cells2[layout.hex_byte_x(left_inner, 10)].bg,
-            Some(BG_CURSOR_EQ)
-        );
-        assert_eq!(
-            cells2[layout.hex_byte_x(left_inner, 11)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_eq!(
-            cells2[layout.hex_byte_x(right_inner, 11)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
+        assert_eq!(cells2[left_pane.hex_byte_x(10)].bg, Some(BG_CURSOR_EQ));
+        assert_eq!(cells2[left_pane.hex_byte_x(11)].bg, Some(BG_MATCH_ACTIVE));
+        assert_eq!(cells2[right_pane.hex_byte_x(11)].bg, Some(BG_MATCH_ACTIVE));
 
         // Verify exact frame dimensions across tiny and wide viewports in both editing and committed modes,
         // including a query longer than the input field.
@@ -2363,8 +2333,8 @@ mod tests {
         assert!(before_plain.contains("⇄"));
 
         // Clicking the swap control in the gutter header swaps sides without moving cursor.
-        let layout = viewer.layout();
-        let (swap_x, swap_y) = layout.swap_indicator_pos().expect("swap control visible");
+        let layout = *viewer.layout();
+        let (swap_x, swap_y) = layout.gutter.swap_icon.expect("swap control visible");
         assert_eq!(click_at(&mut viewer, swap_x, swap_y), InputOutcome::Redraw);
         assert_eq!(viewer.cursor(), 2);
 
@@ -2416,20 +2386,14 @@ mod tests {
         assert_eq!(viewer.cursor(), 2);
         let swapped_search_frame = viewer.render_frame();
         assert!(strip_ansi(&swapped_search_frame).contains("1/3 (R)"));
-        let row_y = layout.left_pane.inner().y + 1;
+        let row_y = layout.data_row_y(0);
         let cells = parse_ansi_cells(swapped_search_frame.split('\n').nth(row_y).unwrap());
-        let left_inner = layout.left_pane.inner();
-        let right_inner = layout.right_pane.inner();
+        let left_pane = layout.left_pane;
+        let right_pane = layout.right_pane;
         // Byte 3 of "cat" is now highlighted on the RIGHT pane instead of LEFT.
-        assert_eq!(
-            cells[layout.hex_byte_x(right_inner, 3)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_ne!(
-            cells[layout.hex_byte_x(left_inner, 3)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_ne!(cells[layout.hex_byte_x(left_inner, 3)].bg, Some(BG_MATCH));
+        assert_eq!(cells[right_pane.hex_byte_x(3)].bg, Some(BG_MATCH_ACTIVE));
+        assert_ne!(cells[left_pane.hex_byte_x(3)].bg, Some(BG_MATCH_ACTIVE));
+        assert_ne!(cells[left_pane.hex_byte_x(3)].bg, Some(BG_MATCH));
 
         // Active search with single-file scope flips LEFT <-> RIGHT to follow the swapped file.
         assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
@@ -2449,10 +2413,8 @@ mod tests {
         // Tight 80-col layout (gutter_w == 1) also renders clickable `⇄`.
         assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
         assert!(viewer.resize(80, 24));
-        let tight_layout = viewer.layout();
-        let (tx, ty) = tight_layout
-            .swap_indicator_pos()
-            .expect("tight swap control");
+        let tight_layout = *viewer.layout();
+        let (tx, ty) = tight_layout.gutter.swap_icon.expect("tight swap control");
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · orig.bin"));
         assert_eq!(click_at(&mut viewer, tx, ty), InputOutcome::Redraw);
         assert!(strip_ansi(&viewer.render_frame()).contains("LEFT · mod.bin"));
@@ -2729,32 +2691,27 @@ mod tests {
         assert!(!be_plain.contains("u32le:"));
 
         // Verify [BE] badge rendered at exact hit-test coordinates and clicking toggles it
-        let layout = viewer.layout();
-        let (badge_start, badge_end) = layout
-            .inspector_endian_badge_x()
-            .expect("endian badge visible");
-        let insp_top = be_plain.lines().nth(layout.inspector.y).unwrap();
-        let rendered_badge: String = insp_top
-            .chars()
-            .skip(badge_start)
-            .take(badge_end - badge_start)
-            .collect();
+        let layout = *viewer.layout();
+        let badge = layout.inspector.endian_badge;
+        assert!(!badge.is_empty(), "endian badge visible");
+        let insp_top = be_plain.lines().nth(badge.y).unwrap();
+        let rendered_badge: String = insp_top.chars().skip(badge.x).take(badge.w).collect();
         assert_eq!(rendered_badge, "[BE]");
 
         // Clicking outside badge on inspector border does not toggle
         assert_eq!(
-            click_at(&mut viewer, badge_start - 1, layout.inspector.y),
+            click_at(&mut viewer, badge.x - 1, badge.y),
             InputOutcome::Unchanged
         );
         assert_eq!(
-            click_at(&mut viewer, badge_end, layout.inspector.y),
+            click_at(&mut viewer, badge.right(), badge.y),
             InputOutcome::Unchanged
         );
         assert_eq!(viewer.endianness(), Endianness::Big);
 
         // Clicking inside badge toggles back to LE
         assert_eq!(
-            click_at(&mut viewer, badge_start + 1, layout.inspector.y),
+            click_at(&mut viewer, badge.x + 1, badge.y),
             InputOutcome::Redraw
         );
         assert_eq!(viewer.endianness(), Endianness::Little);
@@ -2831,8 +2788,8 @@ mod tests {
         assert_eq!(viewer.scroll_row(), scroll_before);
 
         // Clicking anywhere while Help is open dismisses it without moving cursor or swapping.
-        let layout = viewer.layout();
-        let (swap_x, swap_y) = layout.swap_indicator_pos().unwrap();
+        let layout = *viewer.layout();
+        let (swap_x, swap_y) = layout.gutter.swap_icon.unwrap();
         assert_eq!(click_at(&mut viewer, swap_x, swap_y), InputOutcome::Redraw);
         assert!(matches!(viewer.overlay(), Overlay::None));
         assert_eq!(viewer.cursor(), cursor_before);
@@ -2987,21 +2944,20 @@ mod tests {
             FileData::from_bytes("r.bin", right),
         );
         let mut viewer = Viewer::new(report, 120, 24);
-        let layout = viewer.layout();
-        let (bar_start, bar_end) = layout
-            .summary_minimap_x(viewer.diff())
-            .expect("minimap visible at 120 cols");
-        assert!(bar_end > bar_start + 20);
+        let layout = *viewer.layout();
+        let minimap = layout.summary.minimap;
+        assert!(!minimap.is_empty(), "minimap visible at 120 cols");
+        assert!(minimap.w > 20);
 
-        let summary_y = layout.summary.inner().y;
+        let summary_y = minimap.y;
         let frame = viewer.render_frame();
         let summary_cells = parse_ansi_cells(frame.split('\n').nth(summary_y).unwrap());
         // Minimap contains color-coded hotspots (e.g. FG_GREEN for ADD at the right end).
-        assert_eq!(summary_cells[bar_end - 1].ch, '█');
-        assert_eq!(summary_cells[bar_end - 1].fg, Some(FG_GREEN));
+        assert_eq!(summary_cells[minimap.right() - 1].ch, '█');
+        assert_eq!(summary_cells[minimap.right() - 1].fg, Some(FG_GREEN));
 
         // Clicking near the middle of the minimap jumps cursor near half the file.
-        let mid_col = (bar_start + bar_end) / 2;
+        let mid_col = minimap.x + minimap.w / 2;
         assert_eq!(
             click_at(&mut viewer, mid_col, summary_y),
             InputOutcome::Redraw
@@ -3010,7 +2966,7 @@ mod tests {
 
         // Clicking the rightmost cell jumps near EOF.
         assert_eq!(
-            click_at(&mut viewer, bar_end - 1, summary_y),
+            click_at(&mut viewer, minimap.right() - 1, summary_y),
             InputOutcome::Redraw
         );
         assert!(viewer.cursor() > 950);
@@ -3046,22 +3002,13 @@ mod tests {
         assert!(plain.contains("1/2 (L)"));
 
         // Match highlight spans exactly 4 bytes (4..8), NOT 11 bytes (query.len()).
-        let layout = viewer.layout();
-        let row_y = layout.left_pane.inner().y + 1;
+        let layout = *viewer.layout();
+        let row_y = layout.data_row_y(0);
         let cells = parse_ansi_cells(frame.split('\n').nth(row_y).unwrap());
-        let left_inner = layout.left_pane.inner();
-        assert_eq!(
-            cells[layout.hex_byte_x(left_inner, 5)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_eq!(
-            cells[layout.hex_byte_x(left_inner, 7)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
-        assert_ne!(
-            cells[layout.hex_byte_x(left_inner, 8)].bg,
-            Some(BG_MATCH_ACTIVE)
-        );
+        let left_pane = layout.left_pane;
+        assert_eq!(cells[left_pane.hex_byte_x(5)].bg, Some(BG_MATCH_ACTIVE));
+        assert_eq!(cells[left_pane.hex_byte_x(7)].bg, Some(BG_MATCH_ACTIVE));
+        assert_ne!(cells[left_pane.hex_byte_x(8)].bg, Some(BG_MATCH_ACTIVE));
 
         // Next match jumps to right-only match at 20.
         assert_eq!(viewer.handle_key(Key::Down), InputOutcome::Redraw);
@@ -3069,10 +3016,11 @@ mod tests {
         assert!(strip_ansi(&viewer.render_frame()).contains("2/2 (R)"));
 
         // Clicking [HEX] pill toggles back to [STR].
-        let (mode_start, _) =
-            layout::search_mode_pill_x(layout.status, viewer.search().scope).unwrap();
+        let mode_pill = layout
+            .search_bar(viewer.search().scope, viewer.search().mode)
+            .mode_pill;
         assert_eq!(
-            click_at(&mut viewer, mode_start + 1, layout.status.y),
+            click_at(&mut viewer, mode_pill.x + 1, mode_pill.y),
             InputOutcome::Redraw
         );
         assert!(strip_ansi(&viewer.render_frame()).contains("[STR]"));
@@ -3112,16 +3060,16 @@ mod tests {
         assert_eq!(viewer.cursor(), 33);
 
         // Clicking a fold divider row is ignored; clicking a byte on diff row 20 selects it.
-        let layout = viewer.layout();
-        let left_inner = layout.left_pane.inner();
-        let fold0_y = left_inner.y + 1; // leading fold (rows 0..2)
-        let row20_y = left_inner.y + 4; // fold0, row2, fold(3..20), row20
+        let layout = *viewer.layout();
+        let left_pane = layout.left_pane;
+        let fold0_y = layout.data_row_y(0); // leading fold (rows 0..2)
+        let row20_y = layout.data_row_y(3); // fold0, row2, fold(3..20), row20
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(left_inner, 0), fold0_y),
+            click_at(&mut viewer, left_pane.hex_byte_x(0), fold0_y),
             InputOutcome::Unchanged
         );
         assert_eq!(
-            click_at(&mut viewer, layout.hex_byte_x(left_inner, 2), row20_y),
+            click_at(&mut viewer, left_pane.hex_byte_x(2), row20_y),
             InputOutcome::Redraw
         );
         assert_eq!(viewer.cursor(), 322);
@@ -3197,5 +3145,371 @@ mod tests {
         assert_eq!(same_search.handle_key(Key::Char(']')), InputOutcome::Redraw);
         assert_eq!(same_search.cursor(), 12);
         assert!(!same_search.is_diff_only());
+    }
+
+    #[test]
+    fn chrome_geometry_matches_rendered_frame_across_narrow_standard_and_wide_viewports() {
+        let mut left = vec![0x41u8; 512];
+        let mut right = vec![0x41u8; 544];
+        right[8] = 0xAA;
+        left[240..248].copy_from_slice(b"version1");
+        right[240..248].copy_from_slice(b"version2");
+        right[512..544].fill(0xEE);
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("left_fw.bin", left),
+            FileData::from_bytes("right_fw.bin", right),
+        );
+
+        // Cover: badge-omitted (24), exact compact-badge threshold (28), minimap-omitted (38),
+        // narrow 8B/row (60), tight 8B/row (80), wide-summary-sep threshold (96),
+        // comfy 8B/row + wide gutter (120), tight 16B/row (148), comfy 16B/row (170).
+        for &(w, h) in &[
+            (24, 24),
+            (28, 24),
+            (38, 24),
+            (60, 24),
+            (80, 24),
+            (96, 24),
+            (120, 28),
+            (148, 30),
+            (170, 32),
+        ] {
+            let mut viewer = Viewer::new(report.clone(), w, h);
+            let layout = *viewer.layout();
+            let plain = strip_ansi(&viewer.render_frame());
+            let grid: Vec<Vec<char>> = plain.lines().map(|l| l.chars().collect()).collect();
+
+            // 1. Summary minimap bar alignment & edge clicks.
+            let minimap = layout.summary.minimap;
+            if !minimap.is_empty() {
+                for (i, &ch) in grid[minimap.y][minimap.x..minimap.right()]
+                    .iter()
+                    .enumerate()
+                {
+                    let x = minimap.x + i;
+                    assert!(
+                        matches!(ch, '█' | '░'),
+                        "expected minimap cell at ({x}, {}) for {w}x{h}, got {ch:?}",
+                        minimap.y,
+                    );
+                }
+                assert_eq!(grid[minimap.y][minimap.x - 1], ' ');
+                assert_eq!(grid[minimap.y][minimap.right()], ' ');
+
+                let cursor_before = viewer.cursor();
+                assert!(!viewer.click(minimap.x - 1, minimap.y));
+                assert!(!viewer.click(minimap.right(), minimap.y));
+                assert_eq!(viewer.cursor(), cursor_before);
+
+                assert!(viewer.click(minimap.right() - 1, minimap.y));
+                assert!(viewer.cursor() > 400);
+                assert!(viewer.click(minimap.x, minimap.y));
+                assert!(viewer.cursor() < 100);
+            } else if !layout.summary.inner.is_empty() {
+                let body: String = grid[layout.summary.inner.y].iter().collect();
+                assert!(
+                    !body.contains('█') && !body.contains('░'),
+                    "unexpected minimap glyph when minimap rect is empty at {w}x{h}: {body:?}"
+                );
+                let cursor_before = viewer.cursor();
+                for x in layout.summary.inner.x..layout.summary.inner.right() {
+                    assert!(!viewer.click(x, layout.summary.inner.y));
+                }
+                assert_eq!(viewer.cursor(), cursor_before);
+            }
+
+            // 2. Inspector endianness badge alignment & edge clicks.
+            let badge = layout.inspector.endian_badge;
+            if !badge.is_empty() {
+                let rendered: String = grid[badge.y][badge.x..badge.right()].iter().collect();
+                assert_eq!(rendered, viewer.endianness().badge(), "at {w}x{h}");
+
+                let before = viewer.endianness();
+                assert!(!viewer.click(badge.x - 1, badge.y));
+                assert!(!viewer.click(badge.right(), badge.y));
+                assert_eq!(viewer.endianness(), before);
+
+                assert!(viewer.click(badge.x, badge.y));
+                assert_eq!(viewer.endianness(), before.toggle());
+                assert!(viewer.click(badge.right() - 1, badge.y));
+                assert_eq!(viewer.endianness(), before);
+            } else if !layout.inspector.outer.is_empty() {
+                let top: String = grid[layout.inspector.outer.y].iter().collect();
+                assert!(!top.contains("[LE]") && !top.contains("[BE]"), "at {w}x{h}");
+                let before = viewer.endianness();
+                for x in 0..w {
+                    assert!(!viewer.click(x, layout.inspector.outer.y));
+                }
+                assert_eq!(viewer.endianness(), before);
+            }
+
+            // 3. Swap control alignment & hit box.
+            if let Some((sx, sy)) = layout.gutter.swap_icon {
+                assert_eq!(grid[sy][sx], '⇄', "swap icon mismatch at {w}x{h}");
+                let hit = layout.gutter.swap_hit;
+                assert!(hit.contains(sx, sy));
+                assert!(!viewer.click(hit.x.saturating_sub(1), sy));
+                assert!(!viewer.click(hit.right(), sy));
+                assert!(!viewer.click(sx, sy + 1));
+
+                for hx in hit.x..hit.right() {
+                    assert!(
+                        viewer.click(hx, hit.y),
+                        "swap hit failed at ({hx}, {})",
+                        hit.y
+                    );
+                }
+                // Restore original side order when swap_hit width is odd.
+                if hit.w % 2 == 1 {
+                    assert!(viewer.swap_sides());
+                }
+            }
+
+            // 4. Dual-pane header & data row Y alignment.
+            for pane in [layout.left_pane, layout.right_pane] {
+                if pane.inner.is_empty() {
+                    continue;
+                }
+                if pane.hex_x + 2 <= pane.inner.right() {
+                    let hdr: String = grid[pane.header_y()][pane.hex_x..pane.hex_x + 2]
+                        .iter()
+                        .collect();
+                    assert_eq!(hdr, "00", "hex header alignment mismatch at {w}x{h}");
+                }
+                if pane.ascii_x + 5 <= pane.inner.right() {
+                    let asc: String = grid[pane.header_y()][pane.ascii_x..pane.ascii_x + 5]
+                        .iter()
+                        .collect();
+                    assert_eq!(asc, "ASCII", "ASCII header alignment mismatch at {w}x{h}");
+                }
+                if !pane.data_rows.is_empty() {
+                    assert_eq!(pane.data_rows.y, layout.data_row_y(0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_cards_and_borderless_panes_disable_hidden_chrome_hit_targets() {
+        let report = sample_report();
+
+        // Short viewport (80x6): both summary and inspector cards collapsed.
+        let mut short = Viewer::new(report.clone(), 80, 6);
+        let short_layout = *short.layout();
+        assert!(short_layout.summary.outer.is_empty());
+        assert!(short_layout.summary.minimap.is_empty());
+        assert!(short_layout.inspector.outer.is_empty());
+        assert!(short_layout.inspector.endian_badge.is_empty());
+        assert_eq!(short_layout.left_pane.outer.y, 0);
+        // Clicking row 0 on pane border does not trigger minimap or endian toggle;
+        // clicking the gutter `⇄` on row 0 still swaps.
+        let endian_before = short.endianness();
+        assert!(!short.click(5, 0));
+        assert!(!short.click(75, 4));
+        assert_eq!(short.endianness(), endian_before);
+        let (sx, sy) = short_layout.gutter.swap_icon.expect("swap visible on 80x6");
+        assert_eq!(sy, 0);
+        assert!(short.click(sx, sy));
+        assert!(strip_ansi(&short.render_frame()).contains("LEFT · b.bin"));
+
+        // Mid-height viewport (80x11): summary collapsed, inspector visible with clickable badge.
+        let mut mid = Viewer::new(report.clone(), 80, 11);
+        let mid_layout = *mid.layout();
+        assert!(mid_layout.summary.outer.is_empty());
+        assert!(mid_layout.summary.minimap.is_empty());
+        assert!(!mid_layout.inspector.outer.is_empty());
+        let badge = mid_layout.inspector.endian_badge;
+        assert!(!badge.is_empty());
+        let mid_plain = strip_ansi(&mid.render_frame());
+        let insp_line: Vec<char> = mid_plain.lines().nth(badge.y).unwrap().chars().collect();
+        let rendered_badge: String = insp_line[badge.x..badge.right()].iter().collect();
+        assert_eq!(rendered_badge, "[LE]");
+        assert!(mid.click(badge.x, badge.y));
+        assert_eq!(mid.endianness(), Endianness::Big);
+
+        // Ultra-narrow viewport (8x24): panes have width 3 (< 4), so no borders, swap control,
+        // or clickable byte columns exist; at 6x24, pane interiors collapse completely.
+        for w in [8usize, 6] {
+            let mut tiny = Viewer::new(report.clone(), w, 24);
+            let tiny_layout = *tiny.layout();
+            assert!(tiny_layout.summary.minimap.is_empty());
+            assert!(tiny_layout.inspector.endian_badge.is_empty());
+            assert!(tiny_layout.gutter.swap_icon.is_none());
+            assert!(tiny_layout.gutter.swap_hit.is_empty());
+            if w == 6 {
+                assert!(tiny_layout.left_pane.data_rows.is_empty());
+            }
+            for y in 0..24 {
+                for x in 0..w {
+                    assert!(!tiny.click(x, y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_bar_pills_align_with_rendered_frames_and_clicks_across_widths_scopes_and_modes() {
+        let mut left = vec![0x20u8; 128];
+        let mut right = vec![0x20u8; 128];
+        left[4..8].copy_from_slice(b"test");
+        right[32..36].copy_from_slice(b"test");
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+
+        // Test clipped narrow widths (10, 15, 19), standard (80), and wide (160).
+        for &w in &[10usize, 15, 19, 80, 160] {
+            for committed in [false, true] {
+                let mut viewer = Viewer::new(report.clone(), w, 24);
+                assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+                type_chars(&mut viewer, "test");
+                if committed {
+                    assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+                }
+
+                // Cycle through all 3 scopes (BOTH=6, LEFT=6, RIGHT=7) and both modes (STR/HEX).
+                for _ in 0..3 {
+                    for _ in 0..2 {
+                        let scope = viewer.search().scope;
+                        let mode = viewer.search().mode;
+                        let layout = *viewer.layout();
+                        let bar = layout.search_bar(scope, mode);
+                        let status_line: Vec<char> = strip_ansi(&viewer.render_frame())
+                            .lines()
+                            .nth(layout.status.y)
+                            .unwrap()
+                            .chars()
+                            .collect();
+
+                        // Verify brand pill matches rendered text.
+                        let expected_brand: String = " FIND ".chars().take(bar.brand.w).collect();
+                        let rendered_brand: String =
+                            status_line[bar.brand.x..bar.brand.right()].iter().collect();
+                        assert_eq!(
+                            rendered_brand, expected_brand,
+                            "width={w} committed={committed}"
+                        );
+
+                        // Verify scope pill matches rendered text and boundary clicks.
+                        let full_scope = format!("[{}]", scope.label());
+                        if !bar.scope_pill.is_empty() {
+                            let expected_scope: String =
+                                full_scope.chars().take(bar.scope_pill.w).collect();
+                            let rendered_scope: String = status_line
+                                [bar.scope_pill.x..bar.scope_pill.right()]
+                                .iter()
+                                .collect();
+                            assert_eq!(
+                                rendered_scope, expected_scope,
+                                "width={w} committed={committed} scope={scope:?}"
+                            );
+                            // Gap before scope pill does not toggle.
+                            assert!(!viewer.click(bar.scope_pill.x - 1, bar.scope_pill.y));
+                            assert_eq!(viewer.search().scope, scope);
+                            // Clicking inside scope pill cycles scope; cycle back to continue.
+                            assert!(viewer.click(bar.scope_pill.right() - 1, bar.scope_pill.y));
+                            assert_eq!(viewer.search().scope, scope.next());
+                            assert!(viewer.click(bar.scope_pill.x, bar.scope_pill.y));
+                            assert!(viewer.click(bar.scope_pill.x, bar.scope_pill.y));
+                            assert_eq!(viewer.search().scope, scope);
+                        }
+
+                        // Verify mode pill matches rendered text and boundary clicks.
+                        let full_mode = format!("[{}]", mode.label());
+                        if !bar.mode_pill.is_empty() {
+                            let expected_mode: String =
+                                full_mode.chars().take(bar.mode_pill.w).collect();
+                            let rendered_mode: String = status_line
+                                [bar.mode_pill.x..bar.mode_pill.right()]
+                                .iter()
+                                .collect();
+                            assert_eq!(
+                                rendered_mode, expected_mode,
+                                "width={w} committed={committed} scope={scope:?} mode={mode:?}"
+                            );
+                            // Space before mode pill does not toggle mode.
+                            assert!(!viewer.click(bar.mode_pill.x - 1, bar.mode_pill.y));
+                            assert_eq!(viewer.search().mode, mode);
+                            // Space after mode pill (when in bounds) does not toggle mode.
+                            if bar.mode_pill.right() < w {
+                                assert!(!viewer.click(bar.mode_pill.right(), bar.mode_pill.y));
+                                assert_eq!(viewer.search().mode, mode);
+                            }
+                            // Clicking right edge of mode pill toggles mode.
+                            assert!(viewer.click(bar.mode_pill.right() - 1, bar.mode_pill.y));
+                            assert_eq!(viewer.search().mode, mode.toggle());
+                        } else {
+                            // Mode pill clipped off-screen: toggle via key only when editing.
+                            if !committed {
+                                assert_eq!(viewer.handle_key(Key::Ctrl('x')), InputOutcome::Redraw);
+                            }
+                        }
+                    }
+
+                    // Advance scope for next outer iteration.
+                    let bar = viewer
+                        .layout()
+                        .search_bar(viewer.search().scope, viewer.search().mode);
+                    if !bar.scope_pill.is_empty() {
+                        assert!(viewer.click(bar.scope_pill.x, bar.scope_pill.y));
+                    }
+                }
+
+                // Opening Goto while search is committed suppresses search pill clicks.
+                if committed && w >= 80 {
+                    let scope_before = viewer.search().scope;
+                    let mode_before = viewer.search().mode;
+                    let bar = viewer.layout().search_bar(scope_before, mode_before);
+                    assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+                    assert!(!viewer.click(bar.scope_pill.x, bar.scope_pill.y));
+                    assert!(!viewer.click(bar.mode_pill.x, bar.mode_pill.y));
+                    assert_eq!(viewer.search().scope, scope_before);
+                    assert_eq!(viewer.search().mode, mode_before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_layout_refreshes_on_resize_and_swap_while_render_frame_stays_pure() {
+        let left = vec![0x10u8; 64];
+        let mut right = vec![0x10u8; 96];
+        right[4] = 0xFF;
+        let report = DiffReport::compute(
+            FileData::from_bytes("short.bin", left),
+            FileData::from_bytes("long.bin", right),
+        );
+
+        let mut viewer = Viewer::new(report, 80, 24);
+        assert_eq!(
+            *viewer.layout(),
+            Layout::compute(viewer.diff(), 80, 24),
+            "initial cached layout matches compute()"
+        );
+        assert_eq!(viewer.layout().stride, 8);
+
+        // render_frame(&self) is pure and repeatable without mutating state.
+        let f1 = viewer.render_frame();
+        let f2 = viewer.render_frame();
+        assert_eq!(f1, f2);
+
+        // Resize refreshes cached layout (stride 8 -> 16, wide gutter, inspector flags).
+        assert!(viewer.resize(160, 32));
+        assert_eq!(
+            *viewer.layout(),
+            Layout::compute(viewer.diff(), 160, 32),
+            "cached layout refreshed after resize"
+        );
+        assert_eq!(viewer.layout().stride, 16);
+
+        // Swap refreshes cached layout alongside swapped diff report.
+        assert!(viewer.swap_sides());
+        assert_eq!(
+            *viewer.layout(),
+            Layout::compute(viewer.diff(), 160, 32),
+            "cached layout refreshed after swap"
+        );
     }
 }

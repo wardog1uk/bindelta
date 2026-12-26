@@ -1,4 +1,4 @@
-use super::layout::Rect;
+use super::layout::{BorderRowLayout, Rect};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -368,9 +368,8 @@ impl Canvas {
         }
 
         self.draw_border_row(
-            rect.x,
+            rect,
             rect.y,
-            rect.w,
             '╭',
             '╮',
             spec.title_left,
@@ -405,9 +404,8 @@ impl Canvas {
         }
 
         self.draw_border_row(
-            rect.x,
+            rect,
             rect.bottom() - 1,
-            rect.w,
             '╰',
             '╯',
             spec.bottom_left,
@@ -420,9 +418,8 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     fn draw_border_row(
         &mut self,
-        x: usize,
+        box_rect: Rect,
         y: usize,
-        width: usize,
         corner_l: char,
         corner_r: char,
         left_label: &[Span<'_>],
@@ -432,45 +429,47 @@ impl Canvas {
     ) {
         let border_style = Style::new(border_fg, surface_bg);
         let pad_style = Style::new(FG_PRIMARY, surface_bg);
-        let inner_x = x + 1;
-        let inner_w = width - 2;
-        let inner_end = inner_x + inner_w;
+        let row = BorderRowLayout::compute(
+            box_rect,
+            y,
+            spans_width(left_label),
+            spans_width(right_label),
+        );
+        let inner_x = row.left_corner_x + 1;
+        let inner_end = row.right_corner_x;
 
-        self.set(x, y, corner_l, border_style);
-        self.set(inner_end, y, corner_r, border_style);
+        self.set(row.left_corner_x, y, corner_l, border_style);
+        self.set(row.right_corner_x, y, corner_r, border_style);
 
-        let lw = if left_label.is_empty() {
-            0
-        } else {
-            spans_width(left_label) + 3
-        };
-        let mut rw = if right_label.is_empty() {
-            0
-        } else {
-            spans_width(right_label) + 3
-        };
-        if lw + rw > inner_w {
-            rw = 0;
+        if row.has_left {
+            let mut cur = self.put_str(inner_x, y, inner_end, "─", border_style);
+            cur = self.put_str(cur, y, inner_end, " ", pad_style);
+            if !row.left_label.is_empty() {
+                cur = self.put_spans(
+                    row.left_label.x,
+                    y,
+                    row.left_label.right(),
+                    left_label,
+                    surface_bg,
+                );
+            }
+            self.put_str(cur, y, inner_end, " ", pad_style);
         }
 
-        let mut cur = inner_x;
-        if lw > 0 {
-            cur = self.put_str(cur, y, inner_end, "─", border_style);
-            cur = self.put_str(cur, y, inner_end, " ", pad_style);
-            cur = self.put_spans(cur, y, inner_end, left_label, surface_bg);
-            cur = self.put_str(cur, y, inner_end, " ", pad_style);
+        for cx in row.dashes_start..row.dashes_end {
+            self.set(cx, y, '─', border_style);
         }
 
-        let dashes_end = inner_end.saturating_sub(rw);
-        while cur < dashes_end {
-            self.set(cur, y, '─', border_style);
-            cur += 1;
-        }
-
-        if rw > 0 {
-            cur = self.put_str(cur, y, inner_end, " ", pad_style);
-            cur = self.put_spans(cur, y, inner_end, right_label, surface_bg);
-            cur = self.put_str(cur, y, inner_end, " ", pad_style);
+        if !row.right_label.is_empty() {
+            self.put_str(row.dashes_end, y, inner_end, " ", pad_style);
+            let cur = self.put_spans(
+                row.right_label.x,
+                y,
+                row.right_label.right(),
+                right_label,
+                surface_bg,
+            );
+            let cur = self.put_str(cur, y, inner_end, " ", pad_style);
             self.put_str(cur, y, inner_end, "─", border_style);
         }
     }
