@@ -14,6 +14,7 @@ use super::layout::{
     INSPECTOR_TITLE_LEFT, INSPECTOR_TITLE_SEP, InspectorTitleMode, Layout, PaneLayout, Rect,
     SEARCH_BRAND_LABEL, SearchBarLayout, SummaryBarText,
 };
+use super::prompt::LinePrompt;
 use super::{DisplayRow, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
@@ -982,7 +983,7 @@ fn mode_color(mode: SearchMode) -> Color {
 
 fn format_match_counter(viewer: &Viewer) -> (String, Color, bool) {
     let search = viewer.search();
-    if search.query.is_empty() {
+    if search.input.is_empty() {
         let placeholder = match search.mode {
             SearchMode::String => "type string…",
             SearchMode::Hex => "hex (e.g. DE ?? EF)…",
@@ -1045,65 +1046,58 @@ fn paint_search_pills(
     }
 }
 
-fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize, layout: &Layout) {
-    let status = layout.status;
-    let search = viewer.search();
-    canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
+struct PromptBarSpec<'a> {
+    status: Rect,
+    input_x: usize,
+    prompt: &'a LinePrompt,
+    badge: Span<'a>,
+    min_input_w: usize,
+    full_hint: Option<&'a str>,
+    compact_hint: &'a str,
+}
 
-    let y = status.y;
-    let right = status.right();
-    let bar = layout.search_bar(search.scope, search.mode);
-    paint_search_pills(canvas, bar, search.scope, search.mode);
-    let input_x = bar.edit_input_x;
-    if input_x >= right {
+/// Shared horizontally-scrolling input field and right-aligned badge/hint painter
+/// used by both the Search edit bar and the Go-to-Offset bar.
+fn paint_prompt_input_and_tail(canvas: &mut Canvas, spec: PromptBarSpec<'_>) {
+    let y = spec.status.y;
+    let right = spec.status.right();
+    if spec.input_x >= right {
         return;
     }
 
-    let (counter_text, counter_fg, counter_bold) = format_match_counter(viewer);
-    let counter_span = if counter_bold {
-        Span::bold(&counter_text, counter_fg)
+    let remaining = right.saturating_sub(spec.input_x);
+    let badge_w = spec.badge.text.chars().count();
+    let hint = if let Some(full) = spec.full_hint
+        && remaining >= spec.min_input_w + 2 + badge_w + full.chars().count()
+    {
+        full
+    } else if remaining >= spec.min_input_w + 2 + badge_w + spec.compact_hint.chars().count() {
+        spec.compact_hint
     } else {
-        Span::new(&counter_text, counter_fg)
-    };
-    let full_hint = "  Tab scope · ^X hex/str · ↑↓ match · Enter · Esc ";
-    let compact_hint = "  Tab · ^X · ↑↓ · Esc ";
-    let minimal_hint = " ";
-
-    let remaining = right.saturating_sub(input_x);
-    let counter_w = counter_text.chars().count();
-    let min_input_w = 12usize;
-
-    let hint = if remaining >= min_input_w + 2 + counter_w + full_hint.chars().count() {
-        full_hint
-    } else if remaining >= min_input_w + 2 + counter_w + compact_hint.chars().count() {
-        compact_hint
-    } else {
-        minimal_hint
+        " "
     };
 
     let right_spans = [
         Span::new(" ", FG_PRIMARY),
-        counter_span,
+        spec.badge,
         Span::new(hint, FG_MUTED),
     ];
     let right_w = spans_width(&right_spans);
     let (input_end, draw_right) = if remaining > right_w + 3 {
         (right - right_w, true)
-    } else if remaining > counter_w + 3 {
-        (right - (counter_w + 2), false)
+    } else if remaining > badge_w + 3 {
+        (right - (badge_w + 2), false)
     } else {
         (right, false)
     };
 
-    let input_w = input_end.saturating_sub(input_x);
+    let input_w = input_end.saturating_sub(spec.input_x);
     if input_w > 0 {
         let field_style = Style::new(FG_PRIMARY, BG_SURFACE);
-        canvas.fill_rect(Rect::new(input_x, y, input_w, 1), field_style);
+        canvas.fill_rect(Rect::new(spec.input_x, y, input_w, 1), field_style);
 
-        let chars: Vec<char> = search.query.chars().collect();
-        let cursor_idx = search.query[..input_pos.min(search.query.len())]
-            .chars()
-            .count();
+        let chars: Vec<char> = spec.prompt.as_str().chars().collect();
+        let cursor_idx = spec.prompt.cursor_char_index();
         let scroll_chars = if cursor_idx >= input_w {
             cursor_idx + 1 - input_w
         } else {
@@ -1113,7 +1107,7 @@ fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize,
 
         for col in 0..input_w {
             let ci = scroll_chars + col;
-            let x = input_x + col;
+            let x = spec.input_x + col;
             if ci == cursor_idx {
                 let ch = chars.get(ci).copied().unwrap_or(' ');
                 canvas.set(x, y, ch, cursor_style);
@@ -1128,11 +1122,40 @@ fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, input_pos: usize,
     } else if input_end < right {
         let fallback = [
             Span::new(" ", FG_PRIMARY),
-            counter_span,
+            spec.badge,
             Span::new(" ", FG_PRIMARY),
         ];
         canvas.put_spans(input_end, y, right, &fallback, BG_STATUS_BAR);
     }
+}
+
+fn paint_search_edit_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
+    let status = layout.status;
+    let search = viewer.search();
+    canvas.fill_rect(status, Style::new(FG_PRIMARY, BG_STATUS_BAR));
+
+    let bar = layout.search_bar(search.scope, search.mode);
+    paint_search_pills(canvas, bar, search.scope, search.mode);
+
+    let (counter_text, counter_fg, counter_bold) = format_match_counter(viewer);
+    let counter_span = if counter_bold {
+        Span::bold(&counter_text, counter_fg)
+    } else {
+        Span::new(&counter_text, counter_fg)
+    };
+
+    paint_prompt_input_and_tail(
+        canvas,
+        PromptBarSpec {
+            status,
+            input_x: bar.edit_input_x,
+            prompt: &search.input,
+            badge: counter_span,
+            min_input_w: 12,
+            full_hint: Some("  Tab scope · ^X hex/str · ↑↓ match · Enter · Esc "),
+            compact_hint: "  Tab · ^X · ↑↓ · Esc ",
+        },
+    );
 }
 
 fn paint_active_search_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
@@ -1187,7 +1210,7 @@ fn paint_active_search_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout
     ];
     let tail_w = spans_width(&tail_spans);
     let query_budget = remaining.saturating_sub(tail_w);
-    let query_display = truncate_plain(&search.query, query_budget.max(1));
+    let query_display = truncate_plain(search.query(), query_budget.max(1));
 
     let x = canvas.put_str(
         query_x,
@@ -1237,80 +1260,19 @@ fn paint_goto_bar(canvas: &mut Canvas, goto: &GotoPrompt, layout: &Layout) {
         badge_span = badge_span.with_bg(bg);
     }
 
-    let full_hint = "  hex · =dec · % · h# · Enter · Esc ";
-    let compact_hint = "  Enter · Esc ";
-    let minimal_hint = " ";
-
-    let remaining = right.saturating_sub(input_x);
-    let badge_w = badge_text.chars().count();
-    let min_input_w = 10usize;
-
-    let hint = if goto.input.trim().is_empty() {
-        if remaining >= min_input_w + 2 + badge_w + compact_hint.chars().count() {
-            compact_hint
-        } else {
-            minimal_hint
-        }
-    } else if remaining >= min_input_w + 2 + badge_w + full_hint.chars().count() {
-        full_hint
-    } else if remaining >= min_input_w + 2 + badge_w + compact_hint.chars().count() {
-        compact_hint
-    } else {
-        minimal_hint
-    };
-
-    let right_spans = [
-        Span::new(" ", FG_PRIMARY),
-        badge_span,
-        Span::new(hint, FG_MUTED),
-    ];
-    let right_w = spans_width(&right_spans);
-    let (input_end, draw_right) = if remaining > right_w + 3 {
-        (right - right_w, true)
-    } else if remaining > badge_w + 3 {
-        (right - (badge_w + 2), false)
-    } else {
-        (right, false)
-    };
-
-    let input_w = input_end.saturating_sub(input_x);
-    if input_w > 0 {
-        let field_style = Style::new(FG_PRIMARY, BG_SURFACE);
-        canvas.fill_rect(Rect::new(input_x, y, input_w, 1), field_style);
-
-        let chars: Vec<char> = goto.input.chars().collect();
-        let cursor_idx = goto.input[..goto.input_pos.min(goto.input.len())]
-            .chars()
-            .count();
-        let scroll_chars = if cursor_idx >= input_w {
-            cursor_idx + 1 - input_w
-        } else {
-            0
-        };
-        let cursor_style = Style::new(FG_DARK, FG_SKY).bold();
-
-        for col in 0..input_w {
-            let ci = scroll_chars + col;
-            let x = input_x + col;
-            if ci == cursor_idx {
-                let ch = chars.get(ci).copied().unwrap_or(' ');
-                canvas.set(x, y, ch, cursor_style);
-            } else if let Some(&ch) = chars.get(ci) {
-                canvas.set(x, y, ch, field_style);
-            }
-        }
-    }
-
-    if draw_right {
-        canvas.put_spans(input_end, y, right, &right_spans, BG_STATUS_BAR);
-    } else if input_end < right {
-        let fallback = [
-            Span::new(" ", FG_PRIMARY),
-            badge_span,
-            Span::new(" ", FG_PRIMARY),
-        ];
-        canvas.put_spans(input_end, y, right, &fallback, BG_STATUS_BAR);
-    }
+    paint_prompt_input_and_tail(
+        canvas,
+        PromptBarSpec {
+            status,
+            input_x,
+            prompt: &goto.input,
+            badge: badge_span,
+            min_input_w: 10,
+            full_hint: (!goto.input.as_str().trim().is_empty())
+                .then_some("  hex · =dec · % · h# · Enter · Esc "),
+            compact_hint: "  Enter · Esc ",
+        },
+    );
 }
 
 fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
@@ -1319,8 +1281,8 @@ fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
             paint_goto_bar(canvas, goto, layout);
             return;
         }
-        Overlay::SearchEdit(edit) => {
-            paint_search_edit_bar(canvas, viewer, edit.input_pos, layout);
+        Overlay::SearchEdit { .. } => {
+            paint_search_edit_bar(canvas, viewer, layout);
             return;
         }
         Overlay::None | Overlay::Help => {}

@@ -1,5 +1,6 @@
 mod canvas;
 mod layout;
+mod prompt;
 mod render;
 
 #[cfg(test)]
@@ -8,6 +9,7 @@ pub(crate) use self::canvas::test_ansi;
 use crate::diff::{DiffReport, Endianness, SearchMatch, SearchScope, parse_hex_pattern};
 
 use self::layout::{ChromeContext, HitTarget, Layout, PaneSide};
+use self::prompt::{LinePrompt, PromptEdit};
 
 const MOUSE_SCROLL_ROWS: isize = 3;
 
@@ -207,7 +209,7 @@ fn parse_goto_target(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ViewOrigin {
+pub(super) struct ViewOrigin {
     cursor: usize,
     scroll_row: usize,
     diff_only: bool,
@@ -221,8 +223,7 @@ pub(super) struct GotoPreview {
 
 #[derive(Debug, Clone)]
 pub(super) struct GotoPrompt {
-    pub input: String,
-    pub input_pos: usize,
+    pub(self) input: LinePrompt,
     pub preview: Option<GotoPreview>,
     pub error: Option<&'static str>,
     origin: ViewOrigin,
@@ -231,19 +232,12 @@ pub(super) struct GotoPrompt {
 impl GotoPrompt {
     fn new(origin: ViewOrigin) -> Self {
         Self {
-            input: String::new(),
-            input_pos: 0,
+            input: LinePrompt::default(),
             preview: None,
             error: None,
             origin,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct SearchEditPrompt {
-    pub input_pos: usize,
-    origin: ViewOrigin,
 }
 
 /// Mutually exclusive transient overlay state inside [`Viewer`].
@@ -253,7 +247,9 @@ pub(super) enum Overlay {
     None,
     Help,
     Goto(GotoPrompt),
-    SearchEdit(SearchEditPrompt),
+    SearchEdit {
+        origin: ViewOrigin,
+    },
 }
 
 /// Search match highlight level for a rendered byte cell.
@@ -267,7 +263,7 @@ pub(super) enum MatchHighlight {
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchState {
     pub active: bool,
-    pub query: String,
+    pub(self) input: LinePrompt,
     pub scope: SearchScope,
     pub mode: SearchMode,
     pub match_len: usize,
@@ -276,6 +272,9 @@ pub(super) struct SearchState {
 }
 
 impl SearchState {
+    pub(super) fn query(&self) -> &str {
+        self.input.as_str()
+    }
     pub(super) fn active_match_index(&self, cursor: usize) -> Option<usize> {
         if !self.active || self.match_len == 0 || self.matches.is_empty() {
             return None;
@@ -409,7 +408,7 @@ impl Viewer {
         match self.overlay {
             Overlay::Help => self.handle_help_key(key),
             Overlay::Goto(_) => self.handle_goto_key(key),
-            Overlay::SearchEdit(_) => self.handle_search_key(key),
+            Overlay::SearchEdit { .. } => self.handle_search_key(key),
             Overlay::None => self.handle_normal_key(key),
         }
     }
@@ -506,7 +505,7 @@ impl Viewer {
 
     fn reset_search_results(&mut self) {
         self.search.active = false;
-        self.search.query.clear();
+        self.search.input.clear();
         self.search.match_len = 0;
         self.search.invalid_hex = false;
         self.search.matches.clear();
@@ -520,9 +519,9 @@ impl Viewer {
             Overlay::Goto(prompt) => {
                 self.restore_origin(prompt.origin);
             }
-            Overlay::SearchEdit(prompt) => {
+            Overlay::SearchEdit { origin } => {
                 self.reset_search_results();
-                self.restore_origin(prompt.origin);
+                self.restore_origin(origin);
             }
         }
     }
@@ -562,17 +561,14 @@ impl Viewer {
     }
 
     fn open_search(&mut self) -> bool {
-        if matches!(self.overlay, Overlay::SearchEdit(_)) {
+        if matches!(self.overlay, Overlay::SearchEdit { .. }) {
             return false;
         }
         self.dismiss_overlay();
         let origin = self.current_origin();
         self.reset_search_results();
         self.search.active = true;
-        self.overlay = Overlay::SearchEdit(SearchEditPrompt {
-            input_pos: 0,
-            origin,
-        });
+        self.overlay = Overlay::SearchEdit { origin };
         true
     }
 
@@ -630,75 +626,14 @@ impl Viewer {
             return InputOutcome::Unchanged;
         };
 
-        let needs_preview = match key {
-            Key::Char(ch) => {
-                if ch.is_control() {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input.insert(prompt.input_pos, ch);
-                prompt.input_pos += ch.len_utf8();
-                true
+        match prompt.input.handle_key(key) {
+            PromptEdit::Ignored => InputOutcome::Unchanged,
+            PromptEdit::CursorMoved => InputOutcome::Redraw,
+            PromptEdit::TextChanged => {
+                self.refresh_goto_preview();
+                InputOutcome::Redraw
             }
-            Key::Backspace => {
-                if prompt.input_pos == 0 {
-                    return InputOutcome::Unchanged;
-                }
-                let prev = prev_char_boundary(&prompt.input, prompt.input_pos);
-                prompt.input.remove(prev);
-                prompt.input_pos = prev;
-                true
-            }
-            Key::Delete => {
-                if prompt.input_pos >= prompt.input.len() {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input.remove(prompt.input_pos);
-                true
-            }
-            Key::Ctrl('u' | 'U') => {
-                if prompt.input.is_empty() {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input.clear();
-                prompt.input_pos = 0;
-                true
-            }
-            Key::Left => {
-                if prompt.input_pos == 0 {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = prev_char_boundary(&prompt.input, prompt.input_pos);
-                false
-            }
-            Key::Right => {
-                if prompt.input_pos >= prompt.input.len() {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = next_char_boundary(&prompt.input, prompt.input_pos);
-                false
-            }
-            Key::Home => {
-                if prompt.input_pos == 0 {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = 0;
-                false
-            }
-            Key::End => {
-                let len = prompt.input.len();
-                if prompt.input_pos == len {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = len;
-                false
-            }
-            _ => return InputOutcome::Unchanged,
-        };
-
-        if needs_preview {
-            self.refresh_goto_preview();
         }
-        InputOutcome::Redraw
     }
 
     fn handle_search_key(&mut self, key: Key) -> InputOutcome {
@@ -710,7 +645,7 @@ impl Viewer {
             }
             Key::Enter => {
                 self.overlay = Overlay::None;
-                if self.search.query.is_empty() {
+                if self.search.input.is_empty() {
                     self.reset_search_results();
                 }
                 return InputOutcome::Redraw;
@@ -724,92 +659,35 @@ impl Viewer {
             _ => {}
         }
 
-        let Overlay::SearchEdit(prompt) = &mut self.overlay else {
+        let Overlay::SearchEdit { origin } = self.overlay else {
             return InputOutcome::Unchanged;
         };
-        let origin = prompt.origin;
 
-        let needs_refresh = match key {
-            Key::Char(ch) => {
-                if ch.is_control() {
-                    return InputOutcome::Unchanged;
+        match self.search.input.handle_key(key) {
+            PromptEdit::TextChanged => {
+                self.refresh_search_matches(Some(origin));
+                InputOutcome::Redraw
+            }
+            PromptEdit::CursorMoved => InputOutcome::Redraw,
+            PromptEdit::Ignored => match key {
+                Key::Tab => {
+                    self.search.scope = self.search.scope.next();
+                    self.refresh_search_matches(Some(origin));
+                    InputOutcome::Redraw
                 }
-                self.search.query.insert(prompt.input_pos, ch);
-                prompt.input_pos += ch.len_utf8();
-                true
-            }
-            Key::Backspace => {
-                if prompt.input_pos == 0 {
-                    return InputOutcome::Unchanged;
+                Key::BackTab => {
+                    self.search.scope = self.search.scope.prev();
+                    self.refresh_search_matches(Some(origin));
+                    InputOutcome::Redraw
                 }
-                let prev = prev_char_boundary(&self.search.query, prompt.input_pos);
-                self.search.query.remove(prev);
-                prompt.input_pos = prev;
-                true
-            }
-            Key::Delete => {
-                if prompt.input_pos >= self.search.query.len() {
-                    return InputOutcome::Unchanged;
+                Key::Ctrl('x' | 'X') => {
+                    self.search.mode = self.search.mode.toggle();
+                    self.refresh_search_matches(Some(origin));
+                    InputOutcome::Redraw
                 }
-                self.search.query.remove(prompt.input_pos);
-                true
-            }
-            Key::Ctrl('u' | 'U') => {
-                if self.search.query.is_empty() {
-                    return InputOutcome::Unchanged;
-                }
-                self.search.query.clear();
-                prompt.input_pos = 0;
-                true
-            }
-            Key::Left => {
-                if prompt.input_pos == 0 {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = prev_char_boundary(&self.search.query, prompt.input_pos);
-                false
-            }
-            Key::Right => {
-                if prompt.input_pos >= self.search.query.len() {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = next_char_boundary(&self.search.query, prompt.input_pos);
-                false
-            }
-            Key::Home => {
-                if prompt.input_pos == 0 {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = 0;
-                false
-            }
-            Key::End => {
-                let len = self.search.query.len();
-                if prompt.input_pos == len {
-                    return InputOutcome::Unchanged;
-                }
-                prompt.input_pos = len;
-                false
-            }
-            Key::Tab => {
-                self.search.scope = self.search.scope.next();
-                true
-            }
-            Key::BackTab => {
-                self.search.scope = self.search.scope.prev();
-                true
-            }
-            Key::Ctrl('x' | 'X') => {
-                self.search.mode = self.search.mode.toggle();
-                true
-            }
-            _ => return InputOutcome::Unchanged,
-        };
-
-        if needs_refresh {
-            self.refresh_search_matches(Some(origin));
+                _ => InputOutcome::Unchanged,
+            },
         }
-        InputOutcome::Redraw
     }
 
     fn handle_normal_key(&mut self, key: Key) -> InputOutcome {
@@ -953,8 +831,8 @@ impl Viewer {
             return true;
         }
 
-        let origin = match &self.overlay {
-            Overlay::SearchEdit(prompt) => Some(prompt.origin),
+        let origin = match self.overlay {
+            Overlay::SearchEdit { origin } => Some(origin),
             _ => None,
         };
         let ctx = ChromeContext {
@@ -1072,14 +950,14 @@ impl Viewer {
         };
         let origin = prompt.origin;
 
-        if prompt.input.trim().is_empty() {
+        if prompt.input.as_str().trim().is_empty() {
             prompt.preview = None;
             prompt.error = None;
             self.restore_origin(origin);
             return;
         }
 
-        match parse_goto_target(&prompt.input, max_len, hunk_count) {
+        match parse_goto_target(prompt.input.as_str(), max_len, hunk_count) {
             Ok(GotoTarget::Offset(off)) => {
                 prompt.preview = Some(GotoPreview {
                     offset: off,
@@ -1111,7 +989,7 @@ impl Viewer {
     }
 
     fn refresh_search_matches(&mut self, origin: Option<ViewOrigin>) {
-        if self.search.query.is_empty() {
+        if self.search.input.is_empty() {
             self.search.matches.clear();
             self.search.match_len = 0;
             self.search.invalid_hex = false;
@@ -1120,14 +998,14 @@ impl Viewer {
                 return;
             }
         } else {
+            let query = self.search.input.as_str();
             match self.search.mode {
                 SearchMode::String => {
                     self.search.invalid_hex = false;
-                    self.search.match_len = self.search.query.len();
-                    self.search.matches =
-                        self.diff.find_string(&self.search.query, self.search.scope);
+                    self.search.match_len = query.len();
+                    self.search.matches = self.diff.find_string(query, self.search.scope);
                 }
-                SearchMode::Hex => match parse_hex_pattern(&self.search.query) {
+                SearchMode::Hex => match parse_hex_pattern(query) {
                     Ok(pattern) => {
                         self.search.invalid_hex = false;
                         self.search.match_len = pattern.len();
@@ -1409,28 +1287,6 @@ impl Viewer {
     }
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 {
-        i -= 1;
-        if s.is_char_boundary(i) {
-            return i;
-        }
-    }
-    0
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i < s.len() {
-        i += 1;
-        if s.is_char_boundary(i) {
-            return i;
-        }
-    }
-    s.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1438,7 +1294,7 @@ mod tests {
     use crate::viewer::canvas::test_ansi::{parse_ansi_cells, strip_ansi};
     use crate::viewer::canvas::{
         BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT, BG_MATCH, BG_MATCH_ACTIVE,
-        BG_SURFACE, FG_GREEN, FG_LEFT,
+        BG_SURFACE, FG_GREEN, FG_LEFT, FG_SKY,
     };
 
     fn sample_report() -> DiffReport {
@@ -2120,7 +1976,7 @@ mod tests {
 
         // Open search via '/' and type "helo", move left, insert 'l' -> "hello".
         assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
-        assert!(matches!(viewer.overlay(), Overlay::SearchEdit(_)));
+        assert!(matches!(viewer.overlay(), Overlay::SearchEdit { .. }));
         assert!(viewer.search().active);
         type_chars(&mut viewer, "helo");
         assert_eq!(viewer.cursor(), 0); // "helo" not found -> stays at origin
@@ -2884,7 +2740,7 @@ mod tests {
         assert_eq!(viewer.cursor(), 0);
         assert!(!viewer.is_diff_only());
         assert!(viewer.open_search());
-        assert!(matches!(viewer.overlay(), Overlay::SearchEdit(_)));
+        assert!(matches!(viewer.overlay(), Overlay::SearchEdit { .. }));
         assert_eq!(viewer.cursor(), origin_cursor);
         assert!(viewer.is_diff_only());
 
@@ -3533,5 +3389,205 @@ mod tests {
         assert_eq!(buf, empty_viewport.render_frame());
         assert_eq!(buf.capacity(), cap);
         assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn shared_prompts_handle_multibyte_utf8_editing_and_narrow_scrolling() {
+        let left = vec![0x20u8; 256];
+        let mut right = left.clone();
+        let needle = "café→π";
+        right[128..128 + needle.len()].copy_from_slice(needle.as_bytes());
+        right[4] = 0xAA;
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 80, 24);
+        assert_eq!(viewer.cursor(), 4);
+
+        // Multi-byte UTF-8 insert, left/right, mid-string insert, delete, backspace, home/end in Search.
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "caf→π");
+        // Move left twice past 'π' and '→', insert 'é' -> "café→π" matches at offset 128.
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('é')), InputOutcome::Redraw);
+        assert_eq!(viewer.search().query(), "café→π");
+        assert_eq!(viewer.cursor(), 128);
+
+        // Delete '→', undo by re-inserting, then Home + Delete + insert 'c', End + Backspace + 'π'.
+        assert_eq!(viewer.handle_key(Key::Delete), InputOutcome::Redraw);
+        assert_eq!(viewer.search().query(), "caféπ");
+        assert_eq!(viewer.handle_key(Key::Char('→')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Left), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Delete), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('c')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Right), InputOutcome::Unchanged);
+        assert_eq!(viewer.handle_key(Key::Backspace), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char('π')), InputOutcome::Redraw);
+        assert_eq!(viewer.search().query(), "café→π");
+        assert_eq!(viewer.cursor(), 128);
+
+        // Long query scrolls horizontally as cursor moves between End and Home in Search edit bar,
+        // and renders a visible cursor cell with FG_SKY background.
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Ctrl('u')), InputOutcome::Unchanged);
+        viewer.resize(44, 24);
+        type_chars(&mut viewer, "START_0123456789_MIDDLE_END");
+        let end_frame = viewer.render_frame();
+        let end_raw = end_frame.lines().last().unwrap();
+        let end_line = strip_ansi(end_raw);
+        assert!(end_line.contains("END"));
+        assert!(!end_line.contains("START"));
+        assert!(
+            parse_ansi_cells(end_raw)
+                .iter()
+                .any(|c| c.bg == Some(FG_SKY) && c.ch == ' '),
+            "expected visible cursor cell at end of scrolled Search query"
+        );
+
+        assert_eq!(viewer.handle_key(Key::Home), InputOutcome::Redraw);
+        let home_frame = viewer.render_frame();
+        let home_raw = home_frame.lines().last().unwrap();
+        let home_line = strip_ansi(home_raw);
+        assert!(home_line.contains("START"));
+        assert!(!home_line.contains("END"));
+        assert!(
+            parse_ansi_cells(home_raw)
+                .iter()
+                .any(|c| c.bg == Some(FG_SKY) && c.ch == 'S'),
+            "expected visible cursor cell on 'S' at Home of Search query"
+        );
+
+        // Verify right-aligned hint/badge truncation tiers in Search edit bar.
+        viewer.resize(120, 24);
+        assert!(strip_ansi(&viewer.render_frame()).contains("Tab scope"));
+        viewer.resize(72, 24);
+        let search_compact = strip_ansi(&viewer.render_frame());
+        assert!(!search_compact.contains("Tab scope"));
+        assert!(search_compact.contains("Tab · ^X"));
+        viewer.resize(34, 24);
+        let search_badge_only = strip_ansi(&viewer.render_frame());
+        assert!(!search_badge_only.contains("Tab · ^X"));
+        assert!(search_badge_only.contains("No match"));
+        for &(w, h) in &[(1, 1), (4, 2), (10, 4), (20, 6), (34, 10)] {
+            viewer.resize(w, h);
+            let out = viewer.render_frame();
+            let lines: Vec<&str> = out.split('\n').collect();
+            assert_eq!(lines.len(), h, "search height mismatch at {w}x{h}");
+            for (idx, line) in lines.iter().enumerate() {
+                assert_eq!(
+                    strip_ansi(line).chars().count(),
+                    w,
+                    "search width mismatch on line {idx} at {w}x{h}"
+                );
+            }
+        }
+
+        // Cancel Search restores original cursor (4) cleanly.
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4);
+
+        // Multi-byte UTF-8 editing, horizontal scrolling, cursor cell, and truncation in Go-to-Offset.
+        viewer.resize(44, 24);
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "é");
+        assert_eq!(viewer.handle_key(Key::Backspace), InputOutcome::Redraw);
+        type_chars(&mut viewer, "00000000000000000000000000000080");
+        let goto_frame = viewer.render_frame();
+        let goto_raw = goto_frame.lines().last().unwrap();
+        let goto_end_line = strip_ansi(goto_raw);
+        assert!(goto_end_line.contains("80"));
+        assert_eq!(viewer.cursor(), 0x80);
+        assert!(
+            parse_ansi_cells(goto_raw)
+                .iter()
+                .any(|c| c.bg == Some(FG_SKY) && c.ch == ' '),
+            "expected visible cursor cell at end of Goto input"
+        );
+
+        // Verify right-aligned hint/badge truncation tiers in Go-to-Offset bar.
+        viewer.resize(120, 24);
+        assert!(strip_ansi(&viewer.render_frame()).contains("hex · =dec · % · h# · Enter · Esc"));
+        viewer.resize(48, 24);
+        let goto_compact = strip_ansi(&viewer.render_frame());
+        assert!(!goto_compact.contains("hex · =dec · % · h# · Enter · Esc"));
+        assert!(goto_compact.contains("Enter · Esc"));
+        viewer.resize(28, 24);
+        let goto_badge_only = strip_ansi(&viewer.render_frame());
+        assert!(!goto_badge_only.contains("Enter · Esc"));
+        assert!(goto_badge_only.contains("@0x0080"));
+
+        // Narrow terminal widths never panic and always emit exact frame dimensions for Go-to-Offset.
+        for &(w, h) in &[(1, 1), (4, 2), (10, 4), (20, 6), (28, 10)] {
+            viewer.resize(w, h);
+            let out = viewer.render_frame();
+            let lines: Vec<&str> = out.split('\n').collect();
+            assert_eq!(lines.len(), h, "goto height mismatch at {w}x{h}");
+            for (idx, line) in lines.iter().enumerate() {
+                assert_eq!(
+                    strip_ansi(line).chars().count(),
+                    w,
+                    "goto width mismatch on line {idx} at {w}x{h}"
+                );
+            }
+        }
+
+        // Cancel Goto restores original cursor.
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 4);
+    }
+
+    #[test]
+    fn cancelling_search_or_goto_restores_cursor_scroll_and_diff_only_origin() {
+        let mut left = vec![0x11u8; 4096];
+        left[32..37].copy_from_slice(b"equal");
+        let mut right = left.clone();
+        // Place 25 differing rows separated by unchanged rows so diff-only view scrolls past 0,
+        // while "equal" lives on equal row 2 (offset 32).
+        for i in 0..25usize {
+            let row = i * 4 + 4; // rows 4, 8, ..., 100
+            right[row * 16] = 0xAA;
+        }
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("a.bin", left),
+            FileData::from_bytes("b.bin", right),
+        );
+        let mut viewer = Viewer::new(report, 160, 20);
+        // Enter diff-only mode and jump to the last differing row so scroll_row > 0.
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::End), InputOutcome::Redraw);
+        assert!(viewer.is_diff_only());
+        let origin_cursor = viewer.cursor();
+        let origin_scroll = viewer.scroll_row();
+        assert!(origin_scroll > 0, "expected scrolled diff-only origin");
+
+        // Search for "equal" jumps onto equal row 2 (scroll_row -> 0, exits diff-only);
+        // Escape restores cursor, non-zero scroll_row, and diff_only.
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "equal");
+        assert_eq!(viewer.cursor(), 32);
+        assert_ne!(viewer.scroll_row(), origin_scroll);
+        assert!(!viewer.is_diff_only());
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), origin_cursor);
+        assert_eq!(viewer.scroll_row(), origin_scroll);
+        assert!(viewer.is_diff_only());
+
+        // Goto "=32" also jumps to row 2 (scroll_row -> 0, exits diff-only);
+        // Escape restores cursor, non-zero scroll_row, and diff_only.
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "=32");
+        assert_eq!(viewer.cursor(), 32);
+        assert_ne!(viewer.scroll_row(), origin_scroll);
+        assert!(!viewer.is_diff_only());
+        assert_eq!(viewer.handle_key(Key::Escape), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), origin_cursor);
+        assert_eq!(viewer.scroll_row(), origin_scroll);
+        assert!(viewer.is_diff_only());
     }
 }
