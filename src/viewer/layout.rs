@@ -1,14 +1,15 @@
-use crate::diff::{DiffReport, SearchScope};
+use crate::diff::{DiffReport, Endianness, SearchScope};
 
-use super::{Endianness, SearchMode};
+use super::SearchMode;
+use super::render::endian_badge;
 
 pub(super) const INSPECTOR_TITLE_LEFT: &str = "CURSOR INSPECTOR";
 pub(super) const INSPECTOR_TITLE_SEP: &str = " · ";
 pub(super) const SEARCH_BRAND_LABEL: &str = " FIND ";
 
 const INSPECTOR_ENDIAN_BADGE_W: usize = {
-    let le = Endianness::Little.badge().len();
-    let be = Endianness::Big.badge().len();
+    let le = endian_badge(Endianness::Little).len();
+    let be = endian_badge(Endianness::Big).len();
     assert!(le == be);
     le
 };

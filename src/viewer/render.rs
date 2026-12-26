@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use crate::diff::{ByteRelation, HunkKind, OffsetInspection, SearchScope, is_printable_ascii};
+use crate::diff::{
+    ByteRelation, Endianness, HunkKind, OffsetInspection, SearchScope, is_printable_ascii,
+};
 
 use super::canvas::{
     BG_BRAND_PILL, BG_CANVAS, BG_CURSOR_DIFF, BG_CURSOR_EQ, BG_ELEVATED, BG_LEFT_TINT, BG_MATCH,
@@ -12,7 +14,7 @@ use super::layout::{
     INSPECTOR_TITLE_LEFT, INSPECTOR_TITLE_SEP, InspectorTitleMode, Layout, PaneLayout, Rect,
     SEARCH_BRAND_LABEL, SearchBarLayout, SummaryBarText,
 };
-use super::{DisplayRow, Endianness, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
+use super::{DisplayRow, GotoPrompt, MatchHighlight, Overlay, SearchMode, Viewer};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -86,6 +88,20 @@ fn ascii_char(b: u8) -> char {
         b as char
     } else {
         '.'
+    }
+}
+
+pub(super) const fn endian_badge(endian: Endianness) -> &'static str {
+    match endian {
+        Endianness::Little => "[LE]",
+        Endianness::Big => "[BE]",
+    }
+}
+
+fn endian_suffix(endian: Endianness) -> &'static str {
+    match endian {
+        Endianness::Little => "le",
+        Endianness::Big => "be",
     }
 }
 
@@ -763,8 +779,8 @@ fn paint_inspector_card(
     let max_len = diff.max_len();
     let hunk_count = diff.hunk_count();
     let endian = viewer.endianness();
-    let endian_suffix = endian.suffix();
-    let endian_badge = endian.badge();
+    let endian_suffix = endian_suffix(endian);
+    let endian_badge = endian_badge(endian);
     let inspector = layout.inspector;
 
     let l_txt = insp.left.map_or("--".to_string(), |b| {
@@ -790,19 +806,11 @@ fn paint_inspector_card(
         (_, _, ByteRelation::Deleted) => "EOF-DEL".to_string(),
         _ => "-".to_string(),
     };
-    let u16_vals = insp.u16_le.map(|(a, b)| match endian {
-        Endianness::Little => (a, b),
-        Endianness::Big => (a.swap_bytes(), b.swap_bytes()),
-    });
-    let u32_vals = insp.u32_le.map(|(a, b)| match endian {
-        Endianness::Little => (a, b),
-        Endianness::Big => (a.swap_bytes(), b.swap_bytes()),
-    });
-    let u16_info = match u16_vals {
+    let u16_info = match insp.u16(endian) {
         Some((a, b)) => format!("u16{endian_suffix}:{a}→{b}"),
         None => format!("u16{endian_suffix}:-"),
     };
-    let u32_info = match u32_vals {
+    let u32_info = match insp.u32(endian) {
         Some((a, b)) => format!("u32{endian_suffix}:{a}→{b}"),
         None => format!("u32{endian_suffix}:-"),
     };
@@ -893,9 +901,7 @@ fn paint_inspector_card(
 
         // On wide terminals, show a crisp 8-bit diff mask when L != R and/or signed i16
         // preview whenever it fits cleanly with symmetric centering margins.
-        let i16_label = u16_vals.map(|(a, b)| {
-            let sa = a as i16;
-            let sb = b as i16;
+        let i16_label = insp.i16(endian).map(|(sa, sb)| {
             if sa == sb {
                 format!("i16{endian_suffix}:{sa}")
             } else {

@@ -2,7 +2,7 @@ mod canvas;
 mod layout;
 mod render;
 
-use crate::diff::{DiffReport, SearchMatch, SearchScope, parse_hex_pattern};
+use crate::diff::{DiffReport, Endianness, SearchMatch, SearchScope, parse_hex_pattern};
 
 use self::layout::{ChromeContext, HitTarget, Layout, PaneSide};
 
@@ -110,40 +110,6 @@ pub(super) enum DisplayRow {
     Data(usize),
     /// Collapsed run of unchanged rows between diff regions.
     Fold { skipped_rows: usize },
-}
-
-/// Byte order used for multi-byte integer decoding in the Cursor Inspector.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Endianness {
-    #[default]
-    Little,
-    Big,
-}
-
-impl Endianness {
-    /// Flip between little-endian and big-endian decoding.
-    const fn toggle(self) -> Self {
-        match self {
-            Self::Little => Self::Big,
-            Self::Big => Self::Little,
-        }
-    }
-
-    /// Bracketed inspector title badge (`"[LE]"` / `"[BE]"`).
-    pub(super) const fn badge(self) -> &'static str {
-        match self {
-            Self::Little => "[LE]",
-            Self::Big => "[BE]",
-        }
-    }
-
-    /// Lowercase inspector suffix (`"le"` / `"be"`).
-    pub(super) const fn suffix(self) -> &'static str {
-        match self {
-            Self::Little => "le",
-            Self::Big => "be",
-        }
-    }
 }
 
 /// Parsed target from an interactive go-to-offset expression.
@@ -1109,11 +1075,7 @@ impl Viewer {
                 self.jump_cursor_to(off);
             }
             Ok(GotoTarget::Hunk(num)) => {
-                if let Some(off) = num
-                    .checked_sub(1)
-                    .and_then(|idx| self.diff.hunks().get(idx))
-                    .map(|h| h.start)
-                {
+                if let Some(off) = self.diff.hunk_start(num) {
                     prompt.preview = Some(GotoPreview {
                         offset: off,
                         hunk: Some(num),
@@ -3223,7 +3185,11 @@ mod tests {
             let badge = layout.inspector.endian_badge;
             if !badge.is_empty() {
                 let rendered: String = grid[badge.y][badge.x..badge.right()].iter().collect();
-                assert_eq!(rendered, viewer.endianness().badge(), "at {w}x{h}");
+                assert_eq!(
+                    rendered,
+                    render::endian_badge(viewer.endianness()),
+                    "at {w}x{h}"
+                );
 
                 let before = viewer.endianness();
                 assert!(!viewer.click(badge.x - 1, badge.y));

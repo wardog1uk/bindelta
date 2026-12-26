@@ -228,6 +228,24 @@ pub struct HunkCounts {
     pub deleted: usize,
 }
 
+/// Byte order used for multi-byte integer decoding in an [`OffsetInspection`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Endianness {
+    #[default]
+    Little,
+    Big,
+}
+
+impl Endianness {
+    /// Flip between little-endian and big-endian byte order.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Little => Self::Big,
+            Self::Big => Self::Little,
+        }
+    }
+}
+
 /// Byte-level comparison snapshot at a single offset in a [`DiffReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OffsetInspection {
@@ -237,9 +255,44 @@ pub struct OffsetInspection {
     pub relation: ByteRelation,
     pub xor: Option<u8>,
     pub diff_bits: Option<u32>,
-    pub u16_le: Option<(u16, u16)>,
-    pub u32_le: Option<(u32, u32)>,
+    bytes_2: Option<([u8; 2], [u8; 2])>,
+    bytes_4: Option<([u8; 4], [u8; 4])>,
     pub hunk: Option<Hunk>,
+}
+
+impl OffsetInspection {
+    /// Paired unsigned 16-bit integer values at this offset decoded using `endian`.
+    pub const fn u16(&self, endian: Endianness) -> Option<(u16, u16)> {
+        match (self.bytes_2, endian) {
+            (Some((l, r)), Endianness::Little) => {
+                Some((u16::from_le_bytes(l), u16::from_le_bytes(r)))
+            }
+            (Some((l, r)), Endianness::Big) => Some((u16::from_be_bytes(l), u16::from_be_bytes(r))),
+            (None, _) => None,
+        }
+    }
+
+    /// Paired signed 16-bit integer values at this offset decoded using `endian`.
+    pub const fn i16(&self, endian: Endianness) -> Option<(i16, i16)> {
+        match (self.bytes_2, endian) {
+            (Some((l, r)), Endianness::Little) => {
+                Some((i16::from_le_bytes(l), i16::from_le_bytes(r)))
+            }
+            (Some((l, r)), Endianness::Big) => Some((i16::from_be_bytes(l), i16::from_be_bytes(r))),
+            (None, _) => None,
+        }
+    }
+
+    /// Paired unsigned 32-bit integer values at this offset decoded using `endian`.
+    pub const fn u32(&self, endian: Endianness) -> Option<(u32, u32)> {
+        match (self.bytes_4, endian) {
+            (Some((l, r)), Endianness::Little) => {
+                Some((u32::from_le_bytes(l), u32::from_le_bytes(r)))
+            }
+            (Some((l, r)), Endianness::Big) => Some((u32::from_be_bytes(l), u32::from_be_bytes(r))),
+            (None, _) => None,
+        }
+    }
 }
 
 /// Full comparison report between two binary files.
@@ -389,11 +442,6 @@ impl DiffReport {
         }
     }
 
-    /// All grouped difference **Hunk**s in ascending offset order.
-    pub fn hunks(&self) -> &[Hunk] {
-        &self.hunks
-    }
-
     /// Spatial diff overview mapping `0..max_len` into `buckets` columns.
     ///
     /// Returns an empty vector if `buckets == 0`, or all `None` if both files are empty
@@ -508,6 +556,14 @@ impl DiffReport {
         self.hunks.len()
     }
 
+    /// Start offset of the 1-based **Hunk** `number`, or `None` if `number` is `0` or out of range.
+    pub fn hunk_start(&self, number: usize) -> Option<usize> {
+        number
+            .checked_sub(1)
+            .and_then(|idx| self.hunks.get(idx))
+            .map(|h| h.start)
+    }
+
     /// Start offset of the first **Hunk**, or `None` when both files are identical.
     pub fn first_hunk_start(&self) -> Option<usize> {
         self.hunks.first().map(|h| h.start)
@@ -538,7 +594,7 @@ impl DiffReport {
         Some(self.hunks[target].start)
     }
 
-    /// Inspect byte values, XOR/bit delta, little-endian integer views, and containing **Hunk** at `offset`.
+    /// Inspect byte values, XOR/bit delta, multi-byte integer views, and containing **Hunk** at `offset`.
     pub fn inspect(&self, offset: usize) -> OffsetInspection {
         let left = self.left.bytes.get(offset).copied();
         let right = self.right.bytes.get(offset).copied();
@@ -548,10 +604,10 @@ impl DiffReport {
             _ => None,
         };
         let diff_bits = xor.map(u8::count_ones);
-        let u16_le =
-            read_u16_le(&self.left.bytes, offset).zip(read_u16_le(&self.right.bytes, offset));
-        let u32_le =
-            read_u32_le(&self.left.bytes, offset).zip(read_u32_le(&self.right.bytes, offset));
+        let bytes_2 = read_array::<2>(&self.left.bytes, offset)
+            .zip(read_array::<2>(&self.right.bytes, offset));
+        let bytes_4 = read_array::<4>(&self.left.bytes, offset)
+            .zip(read_array::<4>(&self.right.bytes, offset));
         let hunk = self.hunk_at(offset);
 
         OffsetInspection {
@@ -561,8 +617,8 @@ impl DiffReport {
             relation,
             xor,
             diff_bits,
-            u16_le,
-            u32_le,
+            bytes_2,
+            bytes_4,
             hunk,
         }
     }
@@ -570,6 +626,34 @@ impl DiffReport {
     fn hunk_at(&self, offset: usize) -> Option<Hunk> {
         let idx = self.hunks.partition_point(|h| h.end <= offset);
         self.hunks.get(idx).copied().filter(|h| offset >= h.start)
+    }
+
+    fn search_scope(
+        &self,
+        scope: SearchScope,
+        mut find_in: impl FnMut(&[u8]) -> Vec<usize>,
+    ) -> Vec<SearchMatch> {
+        match scope {
+            SearchScope::Left => find_in(&self.left.bytes)
+                .into_iter()
+                .map(|offset| SearchMatch {
+                    offset,
+                    side: MatchSide::Left,
+                })
+                .collect(),
+            SearchScope::Right => find_in(&self.right.bytes)
+                .into_iter()
+                .map(|offset| SearchMatch {
+                    offset,
+                    side: MatchSide::Right,
+                })
+                .collect(),
+            SearchScope::Both => {
+                let left = find_in(&self.left.bytes);
+                let right = find_in(&self.right.bytes);
+                merge_search_matches(&left, &right)
+            }
+        }
     }
 
     /// Find all non-overlapping occurrences of `needle` (as UTF-8 bytes) across the
@@ -584,27 +668,7 @@ impl DiffReport {
         if needle.is_empty() {
             return Vec::new();
         }
-        match scope {
-            SearchScope::Left => find_non_overlapping(&self.left.bytes, needle)
-                .into_iter()
-                .map(|offset| SearchMatch {
-                    offset,
-                    side: MatchSide::Left,
-                })
-                .collect(),
-            SearchScope::Right => find_non_overlapping(&self.right.bytes, needle)
-                .into_iter()
-                .map(|offset| SearchMatch {
-                    offset,
-                    side: MatchSide::Right,
-                })
-                .collect(),
-            SearchScope::Both => {
-                let left = find_non_overlapping(&self.left.bytes, needle);
-                let right = find_non_overlapping(&self.right.bytes, needle);
-                merge_search_matches(&left, &right)
-            }
-        }
+        self.search_scope(scope, |haystack| find_non_overlapping(haystack, needle))
     }
 
     /// Find all non-overlapping occurrences of a hex pattern (which may include `Any`
@@ -630,27 +694,9 @@ impl DiffReport {
             return self.find_bytes(&exact, scope);
         }
 
-        match scope {
-            SearchScope::Left => find_pattern_non_overlapping(&self.left.bytes, pattern)
-                .into_iter()
-                .map(|offset| SearchMatch {
-                    offset,
-                    side: MatchSide::Left,
-                })
-                .collect(),
-            SearchScope::Right => find_pattern_non_overlapping(&self.right.bytes, pattern)
-                .into_iter()
-                .map(|offset| SearchMatch {
-                    offset,
-                    side: MatchSide::Right,
-                })
-                .collect(),
-            SearchScope::Both => {
-                let left = find_pattern_non_overlapping(&self.left.bytes, pattern);
-                let right = find_pattern_non_overlapping(&self.right.bytes, pattern);
-                merge_search_matches(&left, &right)
-            }
-        }
+        self.search_scope(scope, |haystack| {
+            find_pattern_non_overlapping(haystack, pattern)
+        })
     }
 }
 
@@ -686,147 +732,235 @@ fn any_pair_match_32(a: &[u8; 32], b: &[u8; 32], first: u8, second: u8) -> bool 
     hit != 0
 }
 
-fn find_non_overlapping(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+trait AnchorFilter {
+    fn prefilter_32(&self, haystack: &[u8], base: usize) -> bool;
+    fn mask_8(&self, haystack: &[u8], base: usize) -> u64;
+    fn matches_scalar(&self, haystack: &[u8], pos: usize) -> bool;
+}
+
+struct SingleAnchor {
+    idx: usize,
+    byte: u8,
+    splat: u64,
+}
+
+impl SingleAnchor {
+    #[inline(always)]
+    fn new(idx: usize, byte: u8) -> Self {
+        Self {
+            idx,
+            byte,
+            splat: u64::from(byte) * LO_U64,
+        }
+    }
+}
+
+impl AnchorFilter for SingleAnchor {
+    #[inline(always)]
+    fn prefilter_32(&self, haystack: &[u8], base: usize) -> bool {
+        let a: &[u8; 32] = haystack[base + self.idx..base + self.idx + 32]
+            .try_into()
+            .unwrap();
+        any_byte_match_32(a, self.byte)
+    }
+
+    #[inline(always)]
+    fn mask_8(&self, haystack: &[u8], base: usize) -> u64 {
+        let w = read_u64_le_at(haystack, base + self.idx);
+        has_zero_byte(w ^ self.splat)
+    }
+
+    #[inline(always)]
+    fn matches_scalar(&self, haystack: &[u8], pos: usize) -> bool {
+        haystack[pos + self.idx] == self.byte
+    }
+}
+
+struct DualAnchor {
+    idx1: usize,
+    b1: u8,
+    splat1: u64,
+    idx2: usize,
+    b2: u8,
+    splat2: u64,
+}
+
+impl DualAnchor {
+    #[inline(always)]
+    fn new(idx1: usize, b1: u8, idx2: usize, b2: u8) -> Self {
+        Self {
+            idx1,
+            b1,
+            splat1: u64::from(b1) * LO_U64,
+            idx2,
+            b2,
+            splat2: u64::from(b2) * LO_U64,
+        }
+    }
+}
+
+impl AnchorFilter for DualAnchor {
+    #[inline(always)]
+    fn prefilter_32(&self, haystack: &[u8], base: usize) -> bool {
+        let a: &[u8; 32] = haystack[base + self.idx1..base + self.idx1 + 32]
+            .try_into()
+            .unwrap();
+        let b: &[u8; 32] = haystack[base + self.idx2..base + self.idx2 + 32]
+            .try_into()
+            .unwrap();
+        any_pair_match_32(a, b, self.b1, self.b2)
+    }
+
+    #[inline(always)]
+    fn mask_8(&self, haystack: &[u8], base: usize) -> u64 {
+        let w1 = read_u64_le_at(haystack, base + self.idx1);
+        let w2 = read_u64_le_at(haystack, base + self.idx2);
+        has_zero_byte(w1 ^ self.splat1) & has_zero_byte(w2 ^ self.splat2)
+    }
+
+    #[inline(always)]
+    fn matches_scalar(&self, haystack: &[u8], pos: usize) -> bool {
+        haystack[pos + self.idx1] == self.b1 && haystack[pos + self.idx2] == self.b2
+    }
+}
+
+#[inline(always)]
+fn scan_non_overlapping<F: AnchorFilter>(
+    haystack: &[u8],
+    step: usize,
+    filter: F,
+    mut verify: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
     let mut matches = Vec::new();
-    let nlen = needle.len();
-    if nlen == 0 || nlen > haystack.len() {
+    if step == 0 || step > haystack.len() {
         return matches;
     }
 
-    let first = needle[0];
-    let first_splat = u64::from(first) * LO_U64;
-
-    if nlen == 1 {
-        let (blocks, rem32) = haystack.as_chunks::<32>();
-        let mut base = 0usize;
-        for blk in blocks {
-            if any_byte_match_32(blk, first) {
-                let (words, _) = blk.as_chunks::<8>();
-                for (w_idx, chunk) in words.iter().enumerate() {
-                    let w = u64::from_le_bytes(*chunk);
-                    let mut mask = has_zero_byte(w ^ first_splat);
-                    while mask != 0 {
-                        let lane = (mask.trailing_zeros() >> 3) as usize;
-                        mask &= mask - 1;
-                        if chunk[lane] == first {
-                            matches.push(base + w_idx * 8 + lane);
-                        }
-                    }
-                }
-            }
-            base += 32;
-        }
-        let (chunks, rem) = rem32.as_chunks::<8>();
-        for chunk in chunks {
-            let w = u64::from_le_bytes(*chunk);
-            let mut mask = has_zero_byte(w ^ first_splat);
-            while mask != 0 {
-                let lane = (mask.trailing_zeros() >> 3) as usize;
-                mask &= mask - 1;
-                if chunk[lane] == first {
-                    matches.push(base + lane);
-                }
-            }
-            base += 8;
-        }
-        for (j, &b) in rem.iter().enumerate() {
-            if b == first {
-                matches.push(base + j);
-            }
-        }
-        return matches;
-    }
-
-    let mut anchor2 = nlen - 1;
-    if needle[anchor2] == first {
-        for (idx, &b) in needle.iter().enumerate().skip(1) {
-            if b != first {
-                anchor2 = idx;
-                break;
-            }
-        }
-    }
-    let second = needle[anchor2];
-    let second_splat = u64::from(second) * LO_U64;
-    let limit = haystack.len() - nlen;
+    let limit = haystack.len() - step;
     let mut i = 0usize;
 
     if let Some(blk_max) = limit.checked_sub(31) {
         while i <= blk_max {
-            let a: &[u8; 32] = haystack[i..i + 32].try_into().unwrap();
-            let b: &[u8; 32] = haystack[i + anchor2..i + anchor2 + 32].try_into().unwrap();
-            if !any_pair_match_32(a, b, first, second) {
+            if !filter.prefilter_32(haystack, i) {
                 i += 32;
                 continue;
             }
-            let mut matched = false;
+            let block_end = i + 32;
+            let mut next_allowed = i;
+            let mut jumped = false;
             for w_off in (0..32).step_by(8) {
-                let w1 = read_u64_le_at(a, w_off);
-                let w2 = read_u64_le_at(b, w_off);
-                let mut mask = has_zero_byte(w1 ^ first_splat) & has_zero_byte(w2 ^ second_splat);
+                let word_base = i + w_off;
+                let word_end = word_base + 8;
+                if word_end <= next_allowed {
+                    continue;
+                }
+                let mut mask = filter.mask_8(haystack, word_base);
                 while mask != 0 {
                     let lane = (mask.trailing_zeros() >> 3) as usize;
                     mask &= mask - 1;
-                    let pos = i + w_off + lane;
-                    if &haystack[pos..pos + nlen] == needle {
+                    let pos = word_base + lane;
+                    if pos < next_allowed {
+                        continue;
+                    }
+                    if verify(pos) {
                         matches.push(pos);
-                        i = pos + nlen;
-                        matched = true;
-                        break;
+                        let next = pos + step;
+                        if next >= block_end {
+                            i = next;
+                            jumped = true;
+                            break;
+                        }
+                        next_allowed = next;
+                        if next >= word_end {
+                            break;
+                        }
                     }
                 }
-                if matched {
+                if jumped {
                     break;
                 }
             }
-            if !matched {
-                i += 32;
+            if !jumped {
+                i = block_end;
             }
         }
     }
 
     if let Some(swar_max) = limit.checked_sub(7) {
         while i <= swar_max {
-            let w1 = read_u64_le_at(haystack, i);
-            let w2 = read_u64_le_at(haystack, i + anchor2);
-            let mut mask = has_zero_byte(w1 ^ first_splat) & has_zero_byte(w2 ^ second_splat);
-            let mut matched = false;
+            let word_end = i + 8;
+            let mut mask = filter.mask_8(haystack, i);
+            let mut next_allowed = i;
+            let mut jumped = false;
             while mask != 0 {
                 let lane = (mask.trailing_zeros() >> 3) as usize;
                 mask &= mask - 1;
                 let pos = i + lane;
-                if &haystack[pos..pos + nlen] == needle {
+                if pos < next_allowed {
+                    continue;
+                }
+                if verify(pos) {
                     matches.push(pos);
-                    i = pos + nlen;
-                    matched = true;
-                    break;
+                    let next = pos + step;
+                    if next >= word_end {
+                        i = next;
+                        jumped = true;
+                        break;
+                    }
+                    next_allowed = next;
                 }
             }
-            if !matched {
-                i += 8;
+            if !jumped {
+                i = word_end;
             }
         }
     }
 
     while i <= limit {
-        if haystack[i] == first
-            && haystack[i + anchor2] == second
-            && &haystack[i..i + nlen] == needle
-        {
+        if filter.matches_scalar(haystack, i) && verify(i) {
             matches.push(i);
-            i += nlen;
+            i += step;
         } else {
             i += 1;
         }
     }
+
     matches
 }
 
+fn find_non_overlapping(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return Vec::new();
+    }
+
+    let first = needle[0];
+    if nlen == 1 {
+        return scan_non_overlapping(haystack, 1, SingleAnchor::new(0, first), |pos| {
+            haystack[pos] == first
+        });
+    }
+
+    let anchor2 = if needle[nlen - 1] != first {
+        nlen - 1
+    } else {
+        needle
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(_, &b)| b != first)
+            .map_or(nlen - 1, |(idx, _)| idx)
+    };
+    let filter = DualAnchor::new(0, first, anchor2, needle[anchor2]);
+    scan_non_overlapping(haystack, nlen, filter, |pos| {
+        &haystack[pos..pos + nlen] == needle
+    })
+}
+
 fn find_pattern_non_overlapping(haystack: &[u8], pattern: &[HexPatternByte]) -> Vec<usize> {
-    let mut matches = Vec::new();
     let plen = pattern.len();
     if plen == 0 || plen > haystack.len() {
-        return matches;
+        return Vec::new();
     }
 
     let mut exacts: Vec<(usize, u8)> = Vec::new();
@@ -838,82 +972,14 @@ fn find_pattern_non_overlapping(haystack: &[u8], pattern: &[HexPatternByte]) -> 
 
     // All wildcards: every non-overlapping stride matches.
     if exacts.is_empty() {
-        let mut i = 0;
-        let limit = haystack.len() - plen;
-        while i <= limit {
-            matches.push(i);
-            i += plen;
-        }
-        return matches;
+        return (0..=haystack.len() - plen).step_by(plen).collect();
     }
 
     let (idx1, b1) = exacts[0];
-    let splat1 = u64::from(b1) * LO_U64;
-    let limit = haystack.len() - plen;
-    let mut i = 0usize;
-
     if exacts.len() == 1 {
-        if let Some(blk_max) = limit.checked_sub(31) {
-            while i <= blk_max {
-                let a: &[u8; 32] = haystack[i + idx1..i + idx1 + 32].try_into().unwrap();
-                if !any_byte_match_32(a, b1) {
-                    i += 32;
-                    continue;
-                }
-                let mut matched = false;
-                for w_off in (0..32).step_by(8) {
-                    let w1 = read_u64_le_at(a, w_off);
-                    let mut mask = has_zero_byte(w1 ^ splat1);
-                    while mask != 0 {
-                        let lane = (mask.trailing_zeros() >> 3) as usize;
-                        mask &= mask - 1;
-                        let pos = i + w_off + lane;
-                        if haystack[pos + idx1] == b1 {
-                            matches.push(pos);
-                            i = pos + plen;
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if matched {
-                        break;
-                    }
-                }
-                if !matched {
-                    i += 32;
-                }
-            }
-        }
-        if let Some(swar_max) = limit.checked_sub(7) {
-            while i <= swar_max {
-                let w1 = read_u64_le_at(haystack, i + idx1);
-                let mut mask = has_zero_byte(w1 ^ splat1);
-                let mut matched = false;
-                while mask != 0 {
-                    let lane = (mask.trailing_zeros() >> 3) as usize;
-                    mask &= mask - 1;
-                    let pos = i + lane;
-                    if haystack[pos + idx1] == b1 {
-                        matches.push(pos);
-                        i = pos + plen;
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    i += 8;
-                }
-            }
-        }
-        while i <= limit {
-            if haystack[i + idx1] == b1 {
-                matches.push(i);
-                i += plen;
-            } else {
-                i += 1;
-            }
-        }
-        return matches;
+        return scan_non_overlapping(haystack, plen, SingleAnchor::new(idx1, b1), |pos| {
+            haystack[pos + idx1] == b1
+        });
     }
 
     // Pick a second anchor (preferring a distinct byte value from b1).
@@ -923,77 +989,10 @@ fn find_pattern_non_overlapping(haystack: &[u8], pattern: &[HexPatternByte]) -> 
         .copied()
         .find(|&(_, b)| b != b1)
         .unwrap_or(*exacts.last().unwrap());
-    let splat2 = u64::from(b2) * LO_U64;
-
-    if let Some(blk_max) = limit.checked_sub(31) {
-        while i <= blk_max {
-            let a: &[u8; 32] = haystack[i + idx1..i + idx1 + 32].try_into().unwrap();
-            let b: &[u8; 32] = haystack[i + idx2..i + idx2 + 32].try_into().unwrap();
-            if !any_pair_match_32(a, b, b1, b2) {
-                i += 32;
-                continue;
-            }
-            let mut matched = false;
-            for w_off in (0..32).step_by(8) {
-                let w1 = read_u64_le_at(a, w_off);
-                let w2 = read_u64_le_at(b, w_off);
-                let mut mask = has_zero_byte(w1 ^ splat1) & has_zero_byte(w2 ^ splat2);
-                while mask != 0 {
-                    let lane = (mask.trailing_zeros() >> 3) as usize;
-                    mask &= mask - 1;
-                    let pos = i + w_off + lane;
-                    if exacts.iter().all(|&(off, val)| haystack[pos + off] == val) {
-                        matches.push(pos);
-                        i = pos + plen;
-                        matched = true;
-                        break;
-                    }
-                }
-                if matched {
-                    break;
-                }
-            }
-            if !matched {
-                i += 32;
-            }
-        }
-    }
-
-    if let Some(swar_max) = limit.checked_sub(7) {
-        while i <= swar_max {
-            let w1 = read_u64_le_at(haystack, i + idx1);
-            let w2 = read_u64_le_at(haystack, i + idx2);
-            let mut mask = has_zero_byte(w1 ^ splat1) & has_zero_byte(w2 ^ splat2);
-            let mut matched = false;
-            while mask != 0 {
-                let lane = (mask.trailing_zeros() >> 3) as usize;
-                mask &= mask - 1;
-                let pos = i + lane;
-                if exacts.iter().all(|&(off, val)| haystack[pos + off] == val) {
-                    matches.push(pos);
-                    i = pos + plen;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                i += 8;
-            }
-        }
-    }
-
-    while i <= limit {
-        if haystack[i + idx1] == b1
-            && haystack[i + idx2] == b2
-            && exacts.iter().all(|&(off, val)| haystack[i + off] == val)
-        {
-            matches.push(i);
-            i += plen;
-        } else {
-            i += 1;
-        }
-    }
-    matches
+    let filter = DualAnchor::new(idx1, b1, idx2, b2);
+    scan_non_overlapping(haystack, plen, filter, |pos| {
+        exacts.iter().all(|&(off, val)| haystack[pos + off] == val)
+    })
 }
 
 fn merge_search_matches(left: &[usize], right: &[usize]) -> Vec<SearchMatch> {
@@ -1225,16 +1224,9 @@ fn entropy_and_fnv1a_32(data: &[u8]) -> (f64, u32) {
     (entropy, h)
 }
 
-fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let slice = buf.get(offset..end)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let slice = buf.get(offset..end)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+fn read_array<const N: usize>(buf: &[u8], offset: usize) -> Option<[u8; N]> {
+    let end = offset.checked_add(N)?;
+    buf.get(offset..end)?.try_into().ok()
 }
 
 pub fn is_printable_ascii(b: u8) -> bool {
@@ -1369,33 +1361,63 @@ mod tests {
             FileData::from_bytes("r.bin", right),
         );
 
-        // Equal byte with full u16_le and u32_le views
+        // Endianness defaults to Little and toggles cleanly
+        assert_eq!(Endianness::default(), Endianness::Little);
+        assert_eq!(Endianness::Little.toggle(), Endianness::Big);
+        assert_eq!(Endianness::Big.toggle(), Endianness::Little);
+
+        // Equal byte with full LE and BE integer views
         let eq = report.inspect(0);
         assert_eq!(eq.left, Some(0x01));
         assert_eq!(eq.right, Some(0x01));
         assert_eq!(eq.relation, ByteRelation::Equal);
         assert_eq!(eq.xor, Some(0x00));
         assert_eq!(eq.diff_bits, Some(0));
-        assert_eq!(eq.u16_le, Some((0x0201, 0x0201)));
-        assert_eq!(eq.u32_le, Some((0x0403_0201, 0x04FF_0201)));
+        assert_eq!(eq.u16(Endianness::Little), Some((0x0201, 0x0201)));
+        assert_eq!(eq.i16(Endianness::Little), Some((0x0201, 0x0201)));
+        assert_eq!(eq.u32(Endianness::Little), Some((0x0403_0201, 0x04FF_0201)));
+        assert_eq!(eq.u16(Endianness::Big), Some((0x0102, 0x0102)));
+        assert_eq!(eq.i16(Endianness::Big), Some((0x0102, 0x0102)));
+        assert_eq!(eq.u32(Endianness::Big), Some((0x0102_0304, 0x0102_FF04)));
         assert_eq!(eq.hunk, None);
 
+        // Signed negative i16 in little-endian ([0x02, 0xFF] -> 0xFF02 = -254)
+        let neg_le = report.inspect(1);
+        assert_eq!(neg_le.u16(Endianness::Little), Some((0x0302, 0xFF02)));
+        assert_eq!(neg_le.i16(Endianness::Little), Some((770, -254)));
+        assert_eq!(neg_le.u16(Endianness::Big), Some((0x0203, 0x02FF)));
+        assert_eq!(neg_le.i16(Endianness::Big), Some((515, 767)));
+
         // Modified byte inside hunk #1 (0x03 ^ 0xFF = 0xFC -> 6 differing bits)
+        // Signed negative i16 in big-endian ([0xFF, 0x04] -> 0xFF04 = -252)
         let modified = report.inspect(2);
         assert_eq!(modified.relation, ByteRelation::Modified);
         assert_eq!(modified.xor, Some(0xFC));
         assert_eq!(modified.diff_bits, Some(6));
-        assert_eq!(modified.u16_le, Some((0x0403, 0x04FF)));
-        assert_eq!(modified.u32_le, Some((0x2010_0403, 0x2010_04FF)));
+        assert_eq!(modified.u16(Endianness::Little), Some((0x0403, 0x04FF)));
+        assert_eq!(modified.i16(Endianness::Little), Some((0x0403, 0x04FF)));
+        assert_eq!(
+            modified.u32(Endianness::Little),
+            Some((0x2010_0403, 0x2010_04FF))
+        );
+        assert_eq!(modified.u16(Endianness::Big), Some((0x0304, 0xFF04)));
+        assert_eq!(modified.i16(Endianness::Big), Some((0x0304, -252)));
+        assert_eq!(
+            modified.u32(Endianness::Big),
+            Some((0x0304_1020, 0xFF04_1020))
+        );
         assert_eq!(
             modified.hunk.map(|h| (h.id, h.kind)),
             Some((1, HunkKind::Mod))
         );
 
-        // Near EOF of shorter file: u16_le valid, u32_le None
+        // Near EOF of shorter file: u16/i16 valid, u32 None
         let near_eof = report.inspect(4);
-        assert_eq!(near_eof.u16_le, Some((0x2010, 0x2010)));
-        assert_eq!(near_eof.u32_le, None);
+        assert_eq!(near_eof.u16(Endianness::Little), Some((0x2010, 0x2010)));
+        assert_eq!(near_eof.u16(Endianness::Big), Some((0x1020, 0x1020)));
+        assert_eq!(near_eof.i16(Endianness::Big), Some((0x1020, 0x1020)));
+        assert_eq!(near_eof.u32(Endianness::Little), None);
+        assert_eq!(near_eof.u32(Endianness::Big), None);
 
         // Added byte past left EOF
         let added = report.inspect(6);
@@ -1404,8 +1426,12 @@ mod tests {
         assert_eq!(added.relation, ByteRelation::Added);
         assert_eq!(added.xor, None);
         assert_eq!(added.diff_bits, None);
-        assert_eq!(added.u16_le, None);
-        assert_eq!(added.u32_le, None);
+        assert_eq!(added.u16(Endianness::Little), None);
+        assert_eq!(added.i16(Endianness::Little), None);
+        assert_eq!(added.u32(Endianness::Little), None);
+        assert_eq!(added.u16(Endianness::Big), None);
+        assert_eq!(added.i16(Endianness::Big), None);
+        assert_eq!(added.u32(Endianness::Big), None);
         assert_eq!(added.hunk.map(|h| h.id), Some(1));
 
         // Deleted byte past right EOF
@@ -1443,6 +1469,8 @@ mod tests {
             FileData::from_bytes("b.bin", vec![0u8; 32]),
         );
         assert_eq!(identical.hunk_count(), 0);
+        assert_eq!(identical.hunk_start(0), None);
+        assert_eq!(identical.hunk_start(1), None);
         assert_eq!(identical.first_hunk_start(), None);
         assert_eq!(identical.next_hunk_start(0), None);
         assert_eq!(identical.prev_hunk_start(0), None);
@@ -1461,6 +1489,12 @@ mod tests {
             FileData::from_bytes("b.bin", right),
         );
         assert_eq!(report.hunk_count(), 3);
+        assert_eq!(report.hunk_start(0), None);
+        assert_eq!(report.hunk_start(1), Some(10));
+        assert_eq!(report.hunk_start(2), Some(40));
+        assert_eq!(report.hunk_start(3), Some(90));
+        assert_eq!(report.hunk_start(4), None);
+        assert_eq!(report.hunk_start(usize::MAX), None);
         assert_eq!(report.first_hunk_start(), Some(10));
 
         // Forward traversal: before first, at start, inside hunk, between hunks, at/after last
@@ -1764,7 +1798,7 @@ mod tests {
             FileData::from_bytes("l", left.to_vec()),
             FileData::from_bytes("r", right.to_vec()),
         );
-        assert_eq!(report.hunks(), exp_hunks.as_slice());
+        assert_eq!(report.hunks, exp_hunks);
         assert_eq!(report.counts, exp_counts);
         assert_eq!(report.total_changed_bytes, exp_changed);
         assert_eq!(report.identical_pct.to_bits(), exp_pct.to_bits());
@@ -2201,6 +2235,44 @@ mod tests {
         let ov = vec![0xAA, 0xBB, 0xAA, 0xBB, 0xAA];
         let ov_pat = vec![Any, Exact(0xBB), Any];
         assert_eq!(find_pattern_non_overlapping(&ov, &ov_pat), vec![0]);
+
+        // Empty haystack returns no matches for all pattern shapes
+        assert!(find_pattern_non_overlapping(&[], &pat).is_empty());
+        assert!(find_pattern_non_overlapping(&[], &single_anchor).is_empty());
+        assert!(find_pattern_non_overlapping(&[], &[Any]).is_empty());
+
+        // Dense overlapping candidates across 32-byte, 8-byte, and tail boundaries
+        // exercising intra-block advances, cross-word skips, and block-jumping steps.
+        let dense: Vec<u8> = (0..115)
+            .map(|i| match i % 3 {
+                0 => 0x00,
+                1 => 0x01,
+                _ => 0x00,
+            })
+            .collect();
+        let dense_patterns = vec![
+            vec![Any, Exact(0x01)],
+            vec![Any, Exact(0x01), Any],
+            vec![Any, Exact(0x00), Any, Any, Any, Any, Any, Any, Any, Any],
+            vec![Exact(0x00), Any, Exact(0x00)],
+            vec![Exact(0x00), Exact(0x01), Any, Exact(0x00)],
+            vec![Exact(0x00), Any, Any, Any, Exact(0x01), Any, Any, Any, Any],
+        ];
+        for p in &dense_patterns {
+            assert_eq!(
+                find_pattern_non_overlapping(&dense, p),
+                naive_pattern_find(&dense, p),
+                "pattern={p:?}"
+            );
+        }
+        // Long step (> 32) jumps cleanly past entire 32-byte blocks
+        let mut long_pat = vec![Any; 35];
+        long_pat[0] = Exact(0x00);
+        long_pat[34] = Exact(0x01);
+        assert_eq!(
+            find_pattern_non_overlapping(&dense, &long_pat),
+            naive_pattern_find(&dense, &long_pat)
+        );
     }
 
     #[test]
