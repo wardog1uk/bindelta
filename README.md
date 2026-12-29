@@ -23,27 +23,19 @@
 
 ## Installation
 
-Prebuilt binaries and one-line installers are available on the [GitHub Releases](https://github.com/wardog1uk/bindelta/releases/latest) page.
+Prebuilt binaries and a one-line shell installer (macOS & Linux) are available on the [GitHub Releases](https://github.com/wardog1uk/bindelta/releases/latest) page.
 
-### Quick Install (Recommended)
-
-**macOS & Linux**
+### Quick Install (macOS & Linux)
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/wardog1uk/bindelta/releases/latest/download/bindelta-installer.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/wardog1uk/bindelta/releases/latest/download/bindelta-installer.ps1 | iex"
 ```
 
 > **Note:** After running the installer, open a new terminal window if `bindelta` is not immediately recognized on your `PATH`.
 
 ### Manual Download from Releases
 
-If you prefer to download the binary archive yourself:
+If you are on Windows or prefer to download the binary archive yourself:
 
 1. Go to the [latest release](https://github.com/wardog1uk/bindelta/releases/latest) and download the archive for your platform:
 

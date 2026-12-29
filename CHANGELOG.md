@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the Windows PowerShell installer and its installation instructions from `README.md` (Windows users can install from the prebuilt `.zip` release archive).
+
 ## [0.3.1] - 2026-12-26
 
 ### Changed
