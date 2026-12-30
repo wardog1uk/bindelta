@@ -60,7 +60,7 @@ def create_binary_files(
         f"-{deleted_bytes}B deleted across {deletes} block(s))"
     )
 
-# python3 tools/gen_bins.py 65536 --inserts 3 --deletes 2 --out1 original.bin --out2 modified.bin
+# python3 tools/gen_bins.py 65536 --inserts 3 --deletes 2 --out1 tmp/original.bin --out2 tmp/modified.bin
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
