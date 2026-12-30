@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Added
 
 - **Byte Alignment & Shift Handling** (`-a`/`--align` CLI flag and live `a` toggle in the interactive viewer) to prevent cascading false diffs when bytes are inserted or deleted:
@@ -79,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform interactive terminal support (Unix and Windows) with live window resize handling, responsive 8/16-byte row layouts, and automatic static frame output when piped or redirected.
 - Automated prebuilt binary releases and shell/PowerShell installers via `cargo-dist`.
 
-[Unreleased]: https://github.com/wardog1uk/bindelta/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/wardog1uk/bindelta/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/wardog1uk/bindelta/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/wardog1uk/bindelta/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/wardog1uk/bindelta/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wardog1uk/bindelta/compare/v0.1.1...v0.2.0
