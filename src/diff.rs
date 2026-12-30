@@ -2,6 +2,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::align::{Alignment, SegmentKind};
+
 /// Loaded binary file with precomputed display and integrity metadata.
 #[derive(Debug, Clone)]
 pub struct FileData {
@@ -119,15 +121,6 @@ pub enum MatchSide {
 }
 
 impl MatchSide {
-    /// Whether this match covers the requested pane (`true` for left, `false` for right).
-    pub const fn matches_side(self, is_left: bool) -> bool {
-        match self {
-            Self::Left => is_left,
-            Self::Right => !is_left,
-            Self::Both => true,
-        }
-    }
-
     /// Compact side badge for match status display.
     pub const fn tag(self) -> &'static str {
         match self {
@@ -147,11 +140,67 @@ impl MatchSide {
     }
 }
 
+/// Comparison strategy used to build a [`DiffReport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffMode {
+    /// Strict byte-offset-to-byte-offset comparison (default).
+    #[default]
+    Offset,
+    /// Sequence-aligned comparison that realigns shifted matching blocks.
+    Aligned,
+}
+
+impl DiffMode {
+    /// Flip between strict offset comparison and sequence-aligned comparison.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Offset => Self::Aligned,
+            Self::Aligned => Self::Offset,
+        }
+    }
+
+    /// Whether sequence alignment is active.
+    pub const fn is_aligned(self) -> bool {
+        matches!(self, Self::Aligned)
+    }
+}
+
+/// Resolved single-slot comparison entry used for zero-allocation row rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlignedSlot {
+    pub pos: usize,
+    pub left_offset: Option<usize>,
+    pub right_offset: Option<usize>,
+    pub left: Option<u8>,
+    pub right: Option<u8>,
+    pub relation: ByteRelation,
+    /// Whether an unmatched side at this slot is an interior alignment gap rather than EOF.
+    pub is_gap: bool,
+}
+
 /// A byte-offset match of a search query within a [`DiffReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
+    /// Position in the active view coordinate space (equals file offset in `Offset` mode,
+    /// or aligned slot index in `Aligned` mode).
     pub offset: usize,
+    /// Starting byte offset in the left file when this match covers the left side.
+    pub left_offset: Option<usize>,
+    /// Starting byte offset in the right file when this match covers the right side.
+    pub right_offset: Option<usize>,
     pub side: MatchSide,
+}
+
+impl SearchMatch {
+    /// Swap left and right file offsets and flip `MatchSide`.
+    pub const fn swap_sides(self) -> Self {
+        Self {
+            offset: self.offset,
+            left_offset: self.right_offset,
+            right_offset: self.left_offset,
+            side: self.side.swap(),
+        }
+    }
 }
 
 /// A single byte element in a parsed hexadecimal search pattern.
@@ -246,10 +295,18 @@ impl Endianness {
     }
 }
 
-/// Byte-level comparison snapshot at a single offset in a [`DiffReport`].
+/// Byte-level comparison snapshot at a single position in a [`DiffReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OffsetInspection {
+    /// Position in the active coordinate space (file offset in `Offset` mode,
+    /// or aligned slot index in `Aligned` mode).
     pub offset: usize,
+    /// Byte offset in the left file, or `None` at an insertion gap or past left EOF.
+    pub left_offset: Option<usize>,
+    /// Byte offset in the right file, or `None` at a deletion gap or past right EOF.
+    pub right_offset: Option<usize>,
+    /// Whether an unmatched side represents an interior alignment gap rather than EOF.
+    pub is_alignment_gap: bool,
     pub left: Option<u8>,
     pub right: Option<u8>,
     pub relation: ByteRelation,
@@ -261,6 +318,14 @@ pub struct OffsetInspection {
 }
 
 impl OffsetInspection {
+    /// Signed offset shift (`right_offset - left_offset`) when both sides are present.
+    pub const fn shift(&self) -> Option<isize> {
+        match (self.left_offset, self.right_offset) {
+            (Some(l), Some(r)) => Some(r as isize - l as isize),
+            _ => None,
+        }
+    }
+
     /// Paired unsigned 16-bit integer values at this offset decoded using `endian`.
     pub const fn u16(&self, endian: Endianness) -> Option<(u16, u16)> {
         match (self.bytes_2, endian) {
@@ -300,6 +365,8 @@ impl OffsetInspection {
 pub struct DiffReport {
     pub left: FileData,
     pub right: FileData,
+    mode: DiffMode,
+    alignment: Alignment,
     hunks: Vec<Hunk>,
     pub counts: HunkCounts,
     pub total_changed_bytes: usize,
@@ -308,86 +375,24 @@ pub struct DiffReport {
 }
 
 impl DiffReport {
-    /// Compute a [`DiffReport`] comparing `left` and `right`.
+    /// Compute a [`DiffReport`] comparing `left` and `right` in strict offset mode.
+    #[cfg(test)]
     pub fn compute(left: FileData, right: FileData) -> Self {
-        let left_len = left.bytes.len();
-        let right_len = right.bytes.len();
-        let common_len = left_len.min(right_len);
-        let max_len = left_len.max(right_len);
+        Self::compute_with_mode(left, right, DiffMode::Offset)
+    }
 
-        let mut builder = HunkBuilder::new();
-        let l_common = &left.bytes[..common_len];
-        let r_common = &right.bytes[..common_len];
-
-        let (l_blocks, l_block_rem) = l_common.as_chunks::<64>();
-        let (r_blocks, r_block_rem) = r_common.as_chunks::<64>();
-        let mut offset = 0usize;
-
-        for (lb, rb) in l_blocks.iter().zip(r_blocks.iter()) {
-            if lb != rb {
-                let (l_words, _) = lb.as_chunks::<8>();
-                let (r_words, _) = rb.as_chunks::<8>();
-                for (i, (lw, rw)) in l_words.iter().zip(r_words.iter()).enumerate() {
-                    let xor = u64::from_le_bytes(*lw) ^ u64::from_le_bytes(*rw);
-                    if xor != 0 {
-                        let base = offset + i * 8;
-                        let first_off = base + (xor.trailing_zeros() >> 3) as usize;
-                        let last_off = base + 7 - (xor.leading_zeros() >> 3) as usize;
-                        let diff_count = count_nonzero_bytes_u64(xor);
-                        builder.push_span(
-                            &left.bytes,
-                            &right.bytes,
-                            first_off,
-                            last_off,
-                            diff_count,
-                        );
-                    }
-                }
-            }
-            offset += 64;
-        }
-
-        let (l_words, l_tail) = l_block_rem.as_chunks::<8>();
-        let (r_words, r_tail) = r_block_rem.as_chunks::<8>();
-        for (lw, rw) in l_words.iter().zip(r_words.iter()) {
-            let xor = u64::from_le_bytes(*lw) ^ u64::from_le_bytes(*rw);
-            if xor != 0 {
-                let first_off = offset + (xor.trailing_zeros() >> 3) as usize;
-                let last_off = offset + 7 - (xor.leading_zeros() >> 3) as usize;
-                let diff_count = count_nonzero_bytes_u64(xor);
-                builder.push_span(&left.bytes, &right.bytes, first_off, last_off, diff_count);
-            }
-            offset += 8;
-        }
-
-        for (i, (&a, &b)) in l_tail.iter().zip(r_tail.iter()).enumerate() {
-            if a != b {
-                let off = offset + i;
-                builder.push_span(&left.bytes, &right.bytes, off, off, 1);
-            }
-        }
-
-        if common_len < max_len {
-            builder.push_span(
-                &left.bytes,
-                &right.bytes,
-                common_len,
-                max_len - 1,
-                max_len - common_len,
-            );
-        }
-
-        let (hunks, counts, total_changed_bytes) = builder.finish(&left.bytes, &right.bytes);
-        let identical_pct = if max_len == 0 {
-            100.0
-        } else {
-            ((max_len - total_changed_bytes) as f64 / max_len as f64) * 100.0
-        };
-        let size_delta = right_len as isize - left_len as isize;
+    /// Compute a [`DiffReport`] comparing `left` and `right` using `mode`.
+    pub fn compute_with_mode(left: FileData, right: FileData, mode: DiffMode) -> Self {
+        let alignment = build_alignment(&left.bytes, &right.bytes, mode);
+        let (hunks, counts, total_changed_bytes, identical_pct) =
+            build_hunks(&left.bytes, &right.bytes, &alignment, mode);
+        let size_delta = right.bytes.len() as isize - left.bytes.len() as isize;
 
         Self {
             left,
             right,
+            mode,
+            alignment,
             hunks,
             counts,
             total_changed_bytes,
@@ -396,15 +401,125 @@ impl DiffReport {
         }
     }
 
+    /// Active comparison mode (`Offset` or `Aligned`).
+    pub const fn mode(&self) -> DiffMode {
+        self.mode
+    }
+
+    /// Switch comparison mode in place, recomputing alignment and hunks without re-reading
+    /// or re-hashing file bytes.
+    pub fn set_mode(&mut self, mode: DiffMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.alignment = build_alignment(&self.left.bytes, &self.right.bytes, mode);
+        let (hunks, counts, total_changed_bytes, identical_pct) =
+            build_hunks(&self.left.bytes, &self.right.bytes, &self.alignment, mode);
+        self.hunks = hunks;
+        self.counts = counts;
+        self.total_changed_bytes = total_changed_bytes;
+        self.identical_pct = identical_pct;
+    }
+
+    /// Total number of slots in the active coordinate space (`max_len()` in `Offset` mode,
+    /// or aligned slot count including gaps in `Aligned` mode).
+    pub const fn aligned_len(&self) -> usize {
+        self.alignment.aligned_len()
+    }
+
     /// Maximum byte length across both files.
+    #[cfg(test)]
     pub fn max_len(&self) -> usize {
         self.left.bytes.len().max(self.right.bytes.len())
     }
 
+    /// Map a raw byte offset in the left file to its position in the active coordinate space.
+    pub fn aligned_pos_for_left(&self, left_off: usize) -> Option<usize> {
+        self.alignment.aligned_pos_for_left(left_off)
+    }
+
+    /// Map a raw byte offset in the right file to its position in the active coordinate space.
+    pub fn aligned_pos_for_right(&self, right_off: usize) -> Option<usize> {
+        self.alignment.aligned_pos_for_right(right_off)
+    }
+
+    /// Populate up to `out.len()` consecutive slots starting at `base` in a single
+    /// segment lookup, returning the number of valid slots written.
+    pub fn fill_row_slots(&self, base: usize, out: &mut [AlignedSlot]) -> usize {
+        let aligned_len = self.alignment.aligned_len();
+        if base >= aligned_len || out.is_empty() {
+            return 0;
+        }
+        let count = out.len().min(aligned_len - base);
+        let left_bytes = &self.left.bytes;
+        let right_bytes = &self.right.bytes;
+
+        if self.alignment.is_identity() {
+            for (i, slot) in out[..count].iter_mut().enumerate() {
+                let pos = base + i;
+                let left = left_bytes.get(pos).copied();
+                let right = right_bytes.get(pos).copied();
+                let relation = byte_relation(left, right);
+                *slot = AlignedSlot {
+                    pos,
+                    left_offset: left.map(|_| pos),
+                    right_offset: right.map(|_| pos),
+                    left,
+                    right,
+                    relation,
+                    is_gap: false,
+                };
+            }
+            return count;
+        }
+
+        let segments = self.alignment.segments();
+        let mut seg_idx = self
+            .alignment
+            .segment_index_at(base)
+            .unwrap_or(segments.len());
+        let left_len = left_bytes.len();
+        let right_len = right_bytes.len();
+
+        for (i, slot) in out[..count].iter_mut().enumerate() {
+            let pos = base + i;
+            while seg_idx < segments.len() && pos >= segments[seg_idx].aligned_end() {
+                seg_idx += 1;
+            }
+            let seg = segments[seg_idx];
+            let delta = pos - seg.aligned_start;
+            let (left_offset, right_offset) = match seg.kind {
+                SegmentKind::Paired => {
+                    (Some(seg.left_start + delta), Some(seg.right_start + delta))
+                }
+                SegmentKind::InsertRight => (None, Some(seg.right_start + delta)),
+                SegmentKind::DeleteLeft => (Some(seg.left_start + delta), None),
+            };
+            let left = left_offset.and_then(|o| left_bytes.get(o).copied());
+            let right = right_offset.and_then(|o| right_bytes.get(o).copied());
+            let relation = byte_relation(left, right);
+            let is_gap = seg.is_interior_gap(left_len, right_len);
+
+            *slot = AlignedSlot {
+                pos,
+                left_offset,
+                right_offset,
+                left,
+                right,
+                relation,
+                is_gap,
+            };
+        }
+
+        count
+    }
+
     /// Swap the left and right files in place, flipping directional metadata
-    /// (`size_delta`, `Add`/`Del` hunk kinds, and added/deleted counts).
+    /// (`size_delta`, `Add`/`Del` hunk kinds, added/deleted counts, and alignment coordinates).
     pub fn swap_sides(&mut self) {
         std::mem::swap(&mut self.left, &mut self.right);
+        self.alignment.swap_sides();
         self.size_delta = -self.size_delta;
         std::mem::swap(&mut self.counts.added, &mut self.counts.deleted);
         for hunk in &mut self.hunks {
@@ -416,33 +531,60 @@ impl DiffReport {
         }
     }
 
-    /// Byte-level relationship at `offset`.
+    /// Byte-level relationship at `offset` in the active coordinate space.
+    #[cfg(test)]
     pub fn relation_at(&self, offset: usize) -> ByteRelation {
-        match (self.left.bytes.get(offset), self.right.bytes.get(offset)) {
-            (Some(a), Some(b)) if a == b => ByteRelation::Equal,
-            (Some(_), Some(_)) => ByteRelation::Modified,
-            (None, Some(_)) => ByteRelation::Added,
-            (Some(_), None) => ByteRelation::Deleted,
-            (None, None) => ByteRelation::Equal,
-        }
+        let (lo, ro) = self.alignment.map_pos(offset);
+        let left = lo.and_then(|o| self.left.bytes.get(o).copied());
+        let right = ro.and_then(|o| self.right.bytes.get(o).copied());
+        byte_relation(left, right)
     }
 
-    /// Whether any byte in `row_start..row_start + row_width` differs.
+    /// Whether any slot in `row_start..row_start + row_width` differs.
     pub fn row_has_diff(&self, row_start: usize, row_width: usize) -> bool {
-        let end = row_start.saturating_add(row_width).min(self.max_len());
+        let end = row_start
+            .saturating_add(row_width)
+            .min(self.alignment.aligned_len());
         if row_start >= end {
             return false;
         }
-        match (
-            self.left.bytes.get(row_start..end),
-            self.right.bytes.get(row_start..end),
-        ) {
-            (Some(l), Some(r)) => l != r,
-            _ => true,
+        if self.alignment.is_identity() {
+            return match (
+                self.left.bytes.get(row_start..end),
+                self.right.bytes.get(row_start..end),
+            ) {
+                (Some(l), Some(r)) => l != r,
+                _ => true,
+            };
         }
+
+        let segments = self.alignment.segments();
+        let Some(mut idx) = self.alignment.segment_index_at(row_start) else {
+            return false;
+        };
+        let mut pos = row_start;
+        while pos < end && idx < segments.len() {
+            let seg = segments[idx];
+            let seg_end = seg.aligned_end().min(end);
+            match seg.kind {
+                SegmentKind::InsertRight | SegmentKind::DeleteLeft => return true,
+                SegmentKind::Paired => {
+                    let off = pos - seg.aligned_start;
+                    let len = seg_end - pos;
+                    let ls = &self.left.bytes[seg.left_start + off..seg.left_start + off + len];
+                    let rs = &self.right.bytes[seg.right_start + off..seg.right_start + off + len];
+                    if ls != rs {
+                        return true;
+                    }
+                }
+            }
+            pos = seg_end;
+            idx += 1;
+        }
+        false
     }
 
-    /// Spatial diff overview mapping `0..max_len` into `buckets` columns.
+    /// Spatial diff overview mapping `0..aligned_len` into `buckets` columns.
     ///
     /// Returns an empty vector if `buckets == 0`, or all `None` if both files are empty
     /// or identical. For buckets touched by multiple hunks, picks the `HunkKind` with the
@@ -451,7 +593,7 @@ impl DiffReport {
         if buckets == 0 {
             return Vec::new();
         }
-        let max_len = self.max_len();
+        let max_len = self.aligned_len();
         let mut map = vec![None; buckets];
         if max_len == 0 || self.hunks.is_empty() {
             return map;
@@ -596,22 +738,31 @@ impl DiffReport {
 
     /// Inspect byte values, XOR/bit delta, multi-byte integer views, and containing **Hunk** at `offset`.
     pub fn inspect(&self, offset: usize) -> OffsetInspection {
-        let left = self.left.bytes.get(offset).copied();
-        let right = self.right.bytes.get(offset).copied();
-        let relation = self.relation_at(offset);
+        let seg = self.alignment.segment_at(offset);
+        let (left_offset, right_offset) = self.alignment.map_pos(offset);
+        let is_alignment_gap =
+            seg.is_some_and(|s| s.is_interior_gap(self.left.bytes.len(), self.right.bytes.len()));
+        let left = left_offset.and_then(|o| self.left.bytes.get(o).copied());
+        let right = right_offset.and_then(|o| self.right.bytes.get(o).copied());
+        let relation = byte_relation(left, right);
         let xor = match (left, right) {
             (Some(a), Some(b)) => Some(a ^ b),
             _ => None,
         };
         let diff_bits = xor.map(u8::count_ones);
-        let bytes_2 = read_array::<2>(&self.left.bytes, offset)
-            .zip(read_array::<2>(&self.right.bytes, offset));
-        let bytes_4 = read_array::<4>(&self.left.bytes, offset)
-            .zip(read_array::<4>(&self.right.bytes, offset));
+        let bytes_2 = left_offset
+            .and_then(|o| read_array::<2>(&self.left.bytes, o))
+            .zip(right_offset.and_then(|o| read_array::<2>(&self.right.bytes, o)));
+        let bytes_4 = left_offset
+            .and_then(|o| read_array::<4>(&self.left.bytes, o))
+            .zip(right_offset.and_then(|o| read_array::<4>(&self.right.bytes, o)));
         let hunk = self.hunk_at(offset);
 
         OffsetInspection {
             offset,
+            left_offset,
+            right_offset,
+            is_alignment_gap,
             left,
             right,
             relation,
@@ -636,21 +787,45 @@ impl DiffReport {
         match scope {
             SearchScope::Left => find_in(&self.left.bytes)
                 .into_iter()
-                .map(|offset| SearchMatch {
-                    offset,
-                    side: MatchSide::Left,
+                .filter_map(|file_off| {
+                    let pos = self.alignment.aligned_pos_for_left(file_off)?;
+                    Some(SearchMatch {
+                        offset: pos,
+                        left_offset: Some(file_off),
+                        right_offset: None,
+                        side: MatchSide::Left,
+                    })
                 })
                 .collect(),
             SearchScope::Right => find_in(&self.right.bytes)
                 .into_iter()
-                .map(|offset| SearchMatch {
-                    offset,
-                    side: MatchSide::Right,
+                .filter_map(|file_off| {
+                    let pos = self.alignment.aligned_pos_for_right(file_off)?;
+                    Some(SearchMatch {
+                        offset: pos,
+                        left_offset: None,
+                        right_offset: Some(file_off),
+                        side: MatchSide::Right,
+                    })
                 })
                 .collect(),
             SearchScope::Both => {
-                let left = find_in(&self.left.bytes);
-                let right = find_in(&self.right.bytes);
+                let left: Vec<(usize, usize)> = find_in(&self.left.bytes)
+                    .into_iter()
+                    .filter_map(|file_off| {
+                        self.alignment
+                            .aligned_pos_for_left(file_off)
+                            .map(|pos| (pos, file_off))
+                    })
+                    .collect();
+                let right: Vec<(usize, usize)> = find_in(&self.right.bytes)
+                    .into_iter()
+                    .filter_map(|file_off| {
+                        self.alignment
+                            .aligned_pos_for_right(file_off)
+                            .map(|pos| (pos, file_off))
+                    })
+                    .collect();
                 merge_search_matches(&left, &right)
             }
         }
@@ -995,28 +1170,36 @@ fn find_pattern_non_overlapping(haystack: &[u8], pattern: &[HexPatternByte]) -> 
     })
 }
 
-fn merge_search_matches(left: &[usize], right: &[usize]) -> Vec<SearchMatch> {
+fn merge_search_matches(left: &[(usize, usize)], right: &[(usize, usize)]) -> Vec<SearchMatch> {
     let mut out = Vec::with_capacity(left.len().max(right.len()));
     let (mut i, mut j) = (0, 0);
     while i < left.len() && j < right.len() {
-        match left[i].cmp(&right[j]) {
+        let (l_pos, l_off) = left[i];
+        let (r_pos, r_off) = right[j];
+        match l_pos.cmp(&r_pos) {
             std::cmp::Ordering::Less => {
                 out.push(SearchMatch {
-                    offset: left[i],
+                    offset: l_pos,
+                    left_offset: Some(l_off),
+                    right_offset: None,
                     side: MatchSide::Left,
                 });
                 i += 1;
             }
             std::cmp::Ordering::Greater => {
                 out.push(SearchMatch {
-                    offset: right[j],
+                    offset: r_pos,
+                    left_offset: None,
+                    right_offset: Some(r_off),
                     side: MatchSide::Right,
                 });
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
                 out.push(SearchMatch {
-                    offset: left[i],
+                    offset: l_pos,
+                    left_offset: Some(l_off),
+                    right_offset: Some(r_off),
                     side: MatchSide::Both,
                 });
                 i += 1;
@@ -1024,19 +1207,163 @@ fn merge_search_matches(left: &[usize], right: &[usize]) -> Vec<SearchMatch> {
             }
         }
     }
-    for &offset in &left[i..] {
+    for &(offset, l_off) in &left[i..] {
         out.push(SearchMatch {
             offset,
+            left_offset: Some(l_off),
+            right_offset: None,
             side: MatchSide::Left,
         });
     }
-    for &offset in &right[j..] {
+    for &(offset, r_off) in &right[j..] {
         out.push(SearchMatch {
             offset,
+            left_offset: None,
+            right_offset: Some(r_off),
             side: MatchSide::Right,
         });
     }
     out
+}
+
+#[inline(always)]
+const fn byte_relation(left: Option<u8>, right: Option<u8>) -> ByteRelation {
+    match (left, right) {
+        (Some(a), Some(b)) if a == b => ByteRelation::Equal,
+        (Some(_), Some(_)) => ByteRelation::Modified,
+        (None, Some(_)) => ByteRelation::Added,
+        (Some(_), None) => ByteRelation::Deleted,
+        (None, None) => ByteRelation::Equal,
+    }
+}
+
+fn build_alignment(left: &[u8], right: &[u8], mode: DiffMode) -> Alignment {
+    match mode {
+        DiffMode::Offset => Alignment::offset(left.len(), right.len()),
+        DiffMode::Aligned => Alignment::compute(left, right),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanCategory {
+    PairedDiff,
+    Add,
+    Del,
+}
+
+fn build_hunks(
+    left: &[u8],
+    right: &[u8],
+    alignment: &Alignment,
+    mode: DiffMode,
+) -> (Vec<Hunk>, HunkCounts, usize, f64) {
+    let mut builder = HunkBuilder::new(mode);
+
+    for seg in alignment.segments() {
+        match seg.kind {
+            SegmentKind::Paired => {
+                let l_slice = &left[seg.left_start..seg.left_end()];
+                let r_slice = &right[seg.right_start..seg.right_end()];
+                let (l_blocks, l_block_rem) = l_slice.as_chunks::<64>();
+                let (r_blocks, r_block_rem) = r_slice.as_chunks::<64>();
+                let mut rel = 0usize;
+
+                for (lb, rb) in l_blocks.iter().zip(r_blocks.iter()) {
+                    if lb != rb {
+                        let (l_words, _) = lb.as_chunks::<8>();
+                        let (r_words, _) = rb.as_chunks::<8>();
+                        for (i, (lw, rw)) in l_words.iter().zip(r_words.iter()).enumerate() {
+                            let xor = u64::from_le_bytes(*lw) ^ u64::from_le_bytes(*rw);
+                            if xor != 0 {
+                                let base = seg.aligned_start + rel + i * 8;
+                                let first_off = base + (xor.trailing_zeros() >> 3) as usize;
+                                let last_off = base + 7 - (xor.leading_zeros() >> 3) as usize;
+                                let diff_count = count_nonzero_bytes_u64(xor);
+                                builder.push_span(
+                                    left,
+                                    right,
+                                    alignment,
+                                    first_off,
+                                    last_off,
+                                    diff_count,
+                                    SpanCategory::PairedDiff,
+                                );
+                            }
+                        }
+                    }
+                    rel += 64;
+                }
+
+                let (l_words, l_tail) = l_block_rem.as_chunks::<8>();
+                let (r_words, r_tail) = r_block_rem.as_chunks::<8>();
+                for (lw, rw) in l_words.iter().zip(r_words.iter()) {
+                    let xor = u64::from_le_bytes(*lw) ^ u64::from_le_bytes(*rw);
+                    if xor != 0 {
+                        let base = seg.aligned_start + rel;
+                        let first_off = base + (xor.trailing_zeros() >> 3) as usize;
+                        let last_off = base + 7 - (xor.leading_zeros() >> 3) as usize;
+                        let diff_count = count_nonzero_bytes_u64(xor);
+                        builder.push_span(
+                            left,
+                            right,
+                            alignment,
+                            first_off,
+                            last_off,
+                            diff_count,
+                            SpanCategory::PairedDiff,
+                        );
+                    }
+                    rel += 8;
+                }
+
+                for (i, (&a, &b)) in l_tail.iter().zip(r_tail.iter()).enumerate() {
+                    if a != b {
+                        let off = seg.aligned_start + rel + i;
+                        builder.push_span(
+                            left,
+                            right,
+                            alignment,
+                            off,
+                            off,
+                            1,
+                            SpanCategory::PairedDiff,
+                        );
+                    }
+                }
+            }
+            SegmentKind::InsertRight => {
+                builder.push_span(
+                    left,
+                    right,
+                    alignment,
+                    seg.aligned_start,
+                    seg.aligned_end() - 1,
+                    seg.len,
+                    SpanCategory::Add,
+                );
+            }
+            SegmentKind::DeleteLeft => {
+                builder.push_span(
+                    left,
+                    right,
+                    alignment,
+                    seg.aligned_start,
+                    seg.aligned_end() - 1,
+                    seg.len,
+                    SpanCategory::Del,
+                );
+            }
+        }
+    }
+
+    let (hunks, counts, total_changed_bytes) = builder.finish(left, right, alignment);
+    let total_slots = alignment.aligned_len();
+    let identical_pct = if total_slots == 0 {
+        100.0
+    } else {
+        ((total_slots - total_changed_bytes) as f64 / total_slots as f64) * 100.0
+    };
+    (hunks, counts, total_changed_bytes, identical_pct)
 }
 
 #[inline(always)]
@@ -1057,15 +1384,17 @@ fn count_nonzero_bytes_u64(xor: u64) -> usize {
 }
 
 struct HunkBuilder {
+    mode: DiffMode,
     hunks: Vec<Hunk>,
     counts: HunkCounts,
     total_changed_bytes: usize,
-    active: Option<(usize, usize, usize)>,
+    active: Option<(usize, usize, usize, SpanCategory)>,
 }
 
 impl HunkBuilder {
-    fn new() -> Self {
+    fn new(mode: DiffMode) -> Self {
         Self {
+            mode,
             hunks: Vec::new(),
             counts: HunkCounts::default(),
             total_changed_bytes: 0,
@@ -1073,28 +1402,52 @@ impl HunkBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn push_span(
         &mut self,
         left: &[u8],
         right: &[u8],
+        alignment: &Alignment,
         first_off: usize,
         last_off: usize,
         diff_count: usize,
+        cat: SpanCategory,
     ) {
-        if let Some((start, prev, changed)) = self.active {
-            if first_off - prev <= 8 {
-                self.active = Some((start, last_off, changed + diff_count));
+        if let Some((start, prev, changed, active_cat)) = self.active {
+            let compatible = !self.mode.is_aligned() || active_cat == cat;
+            if compatible && first_off - prev <= 8 {
+                self.active = Some((start, last_off, changed + diff_count, active_cat));
                 return;
             }
-            self.emit(left, right, start, prev + 1, changed);
+            self.emit(left, right, alignment, start, prev + 1, changed, active_cat);
         }
-        self.active = Some((first_off, last_off, diff_count));
+        self.active = Some((first_off, last_off, diff_count, cat));
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn emit(&mut self, left: &[u8], right: &[u8], start: usize, end: usize, changed_bytes: usize) {
-        let hunk = classify_hunk(self.hunks.len() + 1, left, right, start, end, changed_bytes);
+    fn emit(
+        &mut self,
+        left: &[u8],
+        right: &[u8],
+        alignment: &Alignment,
+        start: usize,
+        end: usize,
+        changed_bytes: usize,
+        cat: SpanCategory,
+    ) {
+        let hunk = classify_hunk(
+            self.hunks.len() + 1,
+            left,
+            right,
+            alignment,
+            self.mode,
+            cat,
+            start,
+            end,
+            changed_bytes,
+        );
         self.total_changed_bytes += changed_bytes;
         match hunk.kind {
             HunkKind::Mod => self.counts.modified += 1,
@@ -1105,24 +1458,101 @@ impl HunkBuilder {
         self.hunks.push(hunk);
     }
 
-    fn finish(mut self, left: &[u8], right: &[u8]) -> (Vec<Hunk>, HunkCounts, usize) {
-        if let Some((start, prev, changed)) = self.active.take() {
-            self.emit(left, right, start, prev + 1, changed);
+    fn finish(
+        mut self,
+        left: &[u8],
+        right: &[u8],
+        alignment: &Alignment,
+    ) -> (Vec<Hunk>, HunkCounts, usize) {
+        if let Some((start, prev, changed, active_cat)) = self.active.take() {
+            self.emit(left, right, alignment, start, prev + 1, changed, active_cat);
         }
         (self.hunks, self.counts, self.total_changed_bytes)
     }
 }
 
+fn is_printable_pair_span(l_slice: &[u8], r_slice: &[u8], needed: usize) -> bool {
+    let mut printable = 0usize;
+    let mut remaining = l_slice.len().min(r_slice.len());
+    if remaining < needed {
+        return false;
+    }
+    for (lc, rc) in l_slice.chunks(4096).zip(r_slice.chunks(4096)) {
+        let mut chunk_printable = 0u32;
+        for (&a, &b) in lc.iter().zip(rc.iter()) {
+            let both_printable = (a.wrapping_sub(0x20) < 0x5F) & (b.wrapping_sub(0x20) < 0x5F);
+            chunk_printable += u32::from(both_printable);
+        }
+        printable += chunk_printable as usize;
+        remaining -= lc.len();
+        if printable >= needed {
+            return true;
+        }
+        if printable + remaining < needed {
+            return false;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify_hunk(
     id: usize,
     left: &[u8],
     right: &[u8],
+    alignment: &Alignment,
+    mode: DiffMode,
+    cat: SpanCategory,
     start: usize,
     end: usize,
     changed_bytes: usize,
 ) -> Hunk {
     let total_in_span = end - start;
-    let kind = if start >= left.len() {
+    let kind = if mode.is_aligned() {
+        match cat {
+            SpanCategory::Add => HunkKind::Add,
+            SpanCategory::Del => HunkKind::Del,
+            SpanCategory::PairedDiff => {
+                if total_in_span < 4 {
+                    HunkKind::Mod
+                } else {
+                    let needed = total_in_span.div_ceil(2);
+                    let mut printable = 0usize;
+                    let mut pos = start;
+                    if let Some(mut idx) = alignment.segment_index_at(start) {
+                        let segments = alignment.segments();
+                        while pos < end && idx < segments.len() {
+                            let seg = segments[idx];
+                            let seg_end = seg.aligned_end().min(end);
+                            if seg.kind == SegmentKind::Paired {
+                                let off = pos - seg.aligned_start;
+                                let len = seg_end - pos;
+                                let l_slice =
+                                    &left[seg.left_start + off..seg.left_start + off + len];
+                                let r_slice =
+                                    &right[seg.right_start + off..seg.right_start + off + len];
+                                for (&a, &b) in l_slice.iter().zip(r_slice.iter()) {
+                                    let both_printable = (a.wrapping_sub(0x20) < 0x5F)
+                                        & (b.wrapping_sub(0x20) < 0x5F);
+                                    printable += usize::from(both_printable);
+                                }
+                                if printable >= needed {
+                                    break;
+                                }
+                            }
+                            pos = seg_end;
+                            idx += 1;
+                        }
+                    }
+                    if printable >= needed {
+                        HunkKind::Str
+                    } else {
+                        HunkKind::Mod
+                    }
+                }
+            }
+        }
+    } else if start >= left.len() {
         HunkKind::Add
     } else if start >= right.len() {
         HunkKind::Del
@@ -1130,34 +1560,15 @@ fn classify_hunk(
         HunkKind::Mod
     } else {
         let overlap_end = end.min(left.len().min(right.len()));
-        let overlap_len = overlap_end - start;
         let needed = total_in_span.div_ceil(2);
-        if overlap_len < needed {
-            HunkKind::Mod
+        if is_printable_pair_span(
+            &left[start..overlap_end],
+            &right[start..overlap_end],
+            needed,
+        ) {
+            HunkKind::Str
         } else {
-            let mut printable = 0usize;
-            let mut remaining = overlap_len;
-            let l_slice = &left[start..overlap_end];
-            let r_slice = &right[start..overlap_end];
-            let mut result = HunkKind::Mod;
-            for (lc, rc) in l_slice.chunks(4096).zip(r_slice.chunks(4096)) {
-                let mut chunk_printable = 0u32;
-                for (&a, &b) in lc.iter().zip(rc.iter()) {
-                    let both_printable =
-                        (a.wrapping_sub(0x20) < 0x5F) & (b.wrapping_sub(0x20) < 0x5F);
-                    chunk_printable += u32::from(both_printable);
-                }
-                printable += chunk_printable as usize;
-                remaining -= lc.len();
-                if printable >= needed {
-                    result = HunkKind::Str;
-                    break;
-                }
-                if printable + remaining < needed {
-                    break;
-                }
-            }
-            result
+            HunkKind::Mod
         }
     };
 
@@ -1542,60 +1953,42 @@ mod tests {
         );
 
         // Left-only and right-only matches respect scope filtering.
+        let sm = |offset, side| SearchMatch {
+            offset,
+            left_offset: (side != MatchSide::Right).then_some(offset),
+            right_offset: (side != MatchSide::Left).then_some(offset),
+            side,
+        };
         assert_eq!(
             report.find_string("alpha", SearchScope::Both),
-            vec![SearchMatch {
-                offset: 0,
-                side: MatchSide::Left
-            }]
+            vec![sm(0, MatchSide::Left)]
         );
         assert_eq!(
             report.find_string("alpha", SearchScope::Left),
-            vec![SearchMatch {
-                offset: 0,
-                side: MatchSide::Left
-            }]
+            vec![sm(0, MatchSide::Left)]
         );
         assert!(report.find_string("alpha", SearchScope::Right).is_empty());
 
         assert_eq!(
             report.find_string("foo", SearchScope::Both),
-            vec![SearchMatch {
-                offset: 24,
-                side: MatchSide::Right
-            }]
+            vec![sm(24, MatchSide::Right)]
         );
         assert!(report.find_string("foo", SearchScope::Left).is_empty());
 
         // Same offset in both files merges into MatchSide::Both.
         assert_eq!(
             report.find_string("hello", SearchScope::Both),
-            vec![SearchMatch {
-                offset: 6,
-                side: MatchSide::Both
-            }]
+            vec![sm(6, MatchSide::Both)]
         );
 
         // Non-overlapping repeated substring shifted by 1 byte between left (18, 20) and right (19, 21).
         assert_eq!(
             report.find_string("aa", SearchScope::Both),
             vec![
-                SearchMatch {
-                    offset: 18,
-                    side: MatchSide::Left
-                },
-                SearchMatch {
-                    offset: 19,
-                    side: MatchSide::Right
-                },
-                SearchMatch {
-                    offset: 20,
-                    side: MatchSide::Left
-                },
-                SearchMatch {
-                    offset: 21,
-                    side: MatchSide::Right
-                },
+                sm(18, MatchSide::Left),
+                sm(19, MatchSide::Right),
+                sm(20, MatchSide::Left),
+                sm(21, MatchSide::Right),
             ]
         );
 
@@ -1603,10 +1996,7 @@ mod tests {
         assert!(report.find_string("HELLO", SearchScope::Both).is_empty());
         assert_eq!(
             report.find_string("é", SearchScope::Both),
-            vec![SearchMatch {
-                offset: 23,
-                side: MatchSide::Left
-            }]
+            vec![sm(23, MatchSide::Left)]
         );
 
         // Scope cycling wraps cleanly in both directions.
@@ -2138,50 +2528,30 @@ mod tests {
         // Empty pattern
         assert!(report.find_hex_pattern(&[], SearchScope::Both).is_empty());
 
+        let sm = |offset, side| SearchMatch {
+            offset,
+            left_offset: (side != MatchSide::Right).then_some(offset),
+            right_offset: (side != MatchSide::Left).then_some(offset),
+            side,
+        };
+
         // Multi-anchor wildcard pattern: DE ?? BE ??
         let pat = parse_hex_pattern("DE ?? BE **").unwrap();
         assert_eq!(
             report.find_hex_pattern(&pat, SearchScope::Both),
             vec![
-                SearchMatch {
-                    offset: 3,
-                    side: MatchSide::Left
-                },
-                SearchMatch {
-                    offset: 31,
-                    side: MatchSide::Both
-                },
-                SearchMatch {
-                    offset: 96,
-                    side: MatchSide::Right
-                },
+                sm(3, MatchSide::Left),
+                sm(31, MatchSide::Both),
+                sm(96, MatchSide::Right),
             ]
         );
         assert_eq!(
             report.find_hex_pattern(&pat, SearchScope::Left),
-            vec![
-                SearchMatch {
-                    offset: 3,
-                    side: MatchSide::Left
-                },
-                SearchMatch {
-                    offset: 31,
-                    side: MatchSide::Left
-                },
-            ]
+            vec![sm(3, MatchSide::Left), sm(31, MatchSide::Left)]
         );
         assert_eq!(
             report.find_hex_pattern(&pat, SearchScope::Right),
-            vec![
-                SearchMatch {
-                    offset: 31,
-                    side: MatchSide::Right
-                },
-                SearchMatch {
-                    offset: 96,
-                    side: MatchSide::Right
-                },
-            ]
+            vec![sm(31, MatchSide::Right), sm(96, MatchSide::Right)]
         );
 
         // Single-anchor wildcard pattern (?? 0xDE ??)
@@ -2206,10 +2576,7 @@ mod tests {
         let exact_pat = parse_hex_pattern("DE 11 BE 22").unwrap();
         assert_eq!(
             report.find_hex_pattern(&exact_pat, SearchScope::Both),
-            vec![SearchMatch {
-                offset: 3,
-                side: MatchSide::Left
-            }]
+            vec![sm(3, MatchSide::Left)]
         );
 
         // All-wildcard pattern matches non-overlapping strides
@@ -2219,16 +2586,7 @@ mod tests {
         );
         assert_eq!(
             short_report.find_hex_pattern(&[Any, Any], SearchScope::Both),
-            vec![
-                SearchMatch {
-                    offset: 0,
-                    side: MatchSide::Both
-                },
-                SearchMatch {
-                    offset: 2,
-                    side: MatchSide::Left
-                },
-            ]
+            vec![sm(0, MatchSide::Both), sm(2, MatchSide::Left)]
         );
 
         // Non-overlapping wildcard verification: ?? BB ?? on [AA, BB, AA, BB, AA] -> [0]
@@ -2390,5 +2748,144 @@ mod tests {
                 .collect();
             assert_eq!(rep.diff_rows(stride), expected, "stride={stride}");
         }
+    }
+
+    #[test]
+    fn aligned_mode_prevents_cascading_diffs_and_exposes_split_offsets_and_search() {
+        let mut left = Vec::new();
+        for i in 0..256u16 {
+            left.push(((i * 37 + 13) & 0xFF) as u8);
+        }
+        left[120..126].copy_from_slice(b"MARKER");
+
+        // Insert 4 bytes at offset 16 (interior ADD) and delete 3 bytes at offset 200 (interior DEL)
+        let mut right = Vec::new();
+        right.extend_from_slice(&left[..16]);
+        right.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        right.extend_from_slice(&left[16..200]);
+        right.extend_from_slice(&left[203..]);
+
+        let mut report = DiffReport::compute(
+            FileData::from_bytes("orig.bin", left.clone()),
+            FileData::from_bytes("mod.bin", right.clone()),
+        );
+        // Offset mode suffers cascading diffs from offset 16 onward.
+        assert_eq!(report.mode(), DiffMode::Offset);
+        assert!(report.total_changed_bytes > 200);
+        assert!(report.identical_pct < 25.0);
+
+        // Switching to Aligned mode recovers all unchanged blocks and emits interior ADD + DEL hunks.
+        report.set_mode(DiffMode::Aligned);
+        assert_eq!(report.mode(), DiffMode::Aligned);
+        assert_eq!(report.total_changed_bytes, 7);
+        assert_eq!(report.counts.added, 1);
+        assert_eq!(report.counts.deleted, 1);
+        assert_eq!(report.counts.modified, 0);
+        assert!(report.identical_pct > 97.0);
+        assert_eq!(report.size_delta, 1);
+        assert_eq!(report.aligned_len(), 260); // 256 left + 4 inserted
+
+        // Inspect interior insertion gap at aligned pos 16.
+        let ins = report.inspect(16);
+        assert_eq!(ins.left_offset, None);
+        assert_eq!(ins.right_offset, Some(16));
+        assert!(ins.is_alignment_gap);
+        assert_eq!(ins.relation, ByteRelation::Added);
+        assert_eq!(ins.shift(), None);
+
+        // Inspect shifted matching region ("MARKER" at left=120, right=124 -> aligned=124).
+        let shifted_pos = report.aligned_pos_for_left(120).unwrap();
+        assert_eq!(shifted_pos, 124);
+        assert_eq!(report.aligned_pos_for_right(124), Some(124));
+        let shifted = report.inspect(shifted_pos);
+        assert_eq!(shifted.left_offset, Some(120));
+        assert_eq!(shifted.right_offset, Some(124));
+        assert_eq!(shifted.shift(), Some(4));
+        assert_eq!(shifted.relation, ByteRelation::Equal);
+        assert_eq!(
+            shifted.u16(Endianness::Little).map(|(a, b)| a == b),
+            Some(true)
+        );
+        assert_eq!(
+            shifted.u32(Endianness::Little).map(|(a, b)| a == b),
+            Some(true)
+        );
+
+        // Search merges shifted identical occurrences into a single MatchSide::Both entry!
+        let matches = report.find_string("MARKER", SearchScope::Both);
+        assert_eq!(
+            matches,
+            vec![SearchMatch {
+                offset: 124,
+                left_offset: Some(120),
+                right_offset: Some(124),
+                side: MatchSide::Both,
+            }]
+        );
+
+        // Swap sides flips ADD <-> DEL and mirrors split offsets cleanly.
+        let mut swapped = report.clone();
+        swapped.swap_sides();
+        assert_eq!(swapped.counts.added, 1);
+        assert_eq!(swapped.counts.deleted, 1);
+        assert_eq!(swapped.size_delta, -1);
+        let sw_ins = swapped.inspect(16);
+        assert_eq!(sw_ins.left_offset, Some(16));
+        assert_eq!(sw_ins.right_offset, None);
+        assert!(sw_ins.is_alignment_gap);
+        assert_eq!(sw_ins.relation, ByteRelation::Deleted);
+        let sw_shift = swapped.inspect(124);
+        assert_eq!(sw_shift.left_offset, Some(124));
+        assert_eq!(sw_shift.right_offset, Some(120));
+        assert_eq!(sw_shift.shift(), Some(-4));
+
+        // Round-trip back to Offset mode matches fresh computation.
+        report.set_mode(DiffMode::Offset);
+        let fresh = DiffReport::compute(
+            FileData::from_bytes("orig.bin", left),
+            FileData::from_bytes("mod.bin", right),
+        );
+        assert_eq!(report.total_changed_bytes, fresh.total_changed_bytes);
+        assert_eq!(report.hunks, fresh.hunks);
+    }
+
+    #[test]
+    fn fill_row_slots_matches_inspect_across_aligned_gaps_and_eof() {
+        let left = b"0123456789ABCDEF0123456789ABCDEF".to_vec();
+        let mut right = b"01234567".to_vec();
+        right.extend_from_slice(b"XXXX");
+        right.extend_from_slice(&left[8..]);
+
+        let report = DiffReport::compute_with_mode(
+            FileData::from_bytes("l", left),
+            FileData::from_bytes("r", right),
+            DiffMode::Aligned,
+        );
+        let mut buf = [AlignedSlot {
+            pos: 0,
+            left_offset: None,
+            right_offset: None,
+            left: None,
+            right: None,
+            relation: ByteRelation::Equal,
+            is_gap: false,
+        }; 16];
+
+        let mut base = 0;
+        while base < report.aligned_len() {
+            let count = report.fill_row_slots(base, &mut buf);
+            assert!(count > 0 && count <= 16);
+            for slot in &buf[..count] {
+                let insp = report.inspect(slot.pos);
+                assert_eq!(slot.left_offset, insp.left_offset);
+                assert_eq!(slot.right_offset, insp.right_offset);
+                assert_eq!(slot.left, insp.left);
+                assert_eq!(slot.right, insp.right);
+                assert_eq!(slot.relation, insp.relation);
+                assert_eq!(slot.is_gap, insp.is_alignment_gap);
+            }
+            base += 16;
+        }
+        assert_eq!(report.fill_row_slots(report.aligned_len(), &mut buf), 0);
     }
 }

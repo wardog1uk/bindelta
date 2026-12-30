@@ -93,6 +93,13 @@ pub(crate) const KEYBINDINGS: &[KeybindingDoc] = &[
     },
     KeybindingDoc {
         section: KeybindingSection::Actions,
+        cli_keys: "a",
+        cli_desc: "Toggle byte alignment (shift handling)",
+        modal_keys: "a",
+        modal_desc: "Toggle byte alignment",
+    },
+    KeybindingDoc {
+        section: KeybindingSection::Actions,
         cli_keys: "s, Click ⇄",
         cli_desc: "Swap left and right files",
         modal_keys: "s",
@@ -240,22 +247,52 @@ impl SearchMode {
 /// Parsed target from an interactive go-to-offset expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GotoTarget {
-    /// Clamped 0-based byte offset.
+    /// Clamped 0-based byte offset (left file in aligned mode, or shared offset in offset mode).
     Offset(usize),
+    /// Explicit 0-based left-file byte offset (`l0x1A0`, `l=416`).
+    LeftOffset(usize),
+    /// Explicit 0-based right-file byte offset (`r0x1A0`, `r=416`).
+    RightOffset(usize),
+    /// Direct position in the active view coordinate space (used by `%`).
+    AlignedPos(usize),
     /// 1-based hunk number (`1..=hunk_count`).
     Hunk(usize),
+}
+
+fn parse_unsigned_offset(s: &str, max_len: usize) -> Result<usize, &'static str> {
+    let max_idx = max_len.saturating_sub(1);
+    if let Some(dec_str) = s.strip_prefix('=').or_else(|| s.strip_prefix('#')) {
+        if dec_str.is_empty() || !dec_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid decimal");
+        }
+        let off: usize = dec_str.parse().map_err(|_| "Offset too large")?;
+        return Ok(off.min(max_idx));
+    }
+
+    let hex_str = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid offset");
+    }
+    let off = usize::from_str_radix(hex_str, 16).map_err(|_| "Offset too large")?;
+    Ok(off.min(max_idx))
 }
 
 /// Parse a flexible go-to-offset expression:
 /// - Hex by default or with `0x`/`0X` prefix (`1A0`, `0x1A0`, `ff`)
 /// - Decimal with `=` or `#` prefix (`=256`, `#256`)
-/// - Percentage of `max_len` with trailing `%` (`0%`..=`100%`, e.g. `50%`, `12.5%`)
+/// - Side-qualified left/right offset with `l`/`r` prefix (`l0x1A0`, `r=256`)
+/// - Percentage of `aligned_len` with trailing `%` (`0%`..=`100%`, e.g. `50%`, `12.5%`)
 /// - 1-based hunk number with `h`/`H` prefix (`h3`, `H3`)
 ///
-/// Offset targets are clamped to `max_len.saturating_sub(1)`.
+/// Offset targets are clamped to the target range's maximum valid index.
 fn parse_goto_target(
     input: &str,
-    max_len: usize,
+    aligned_len: usize,
+    left_len: usize,
+    right_len: usize,
     hunk_count: usize,
 ) -> Result<GotoTarget, &'static str> {
     let s = input.trim();
@@ -263,7 +300,7 @@ fn parse_goto_target(
         return Err("Empty input");
     }
 
-    let max_idx = max_len.saturating_sub(1);
+    let max_idx = aligned_len.saturating_sub(1);
 
     if let Some(pct_str) = s.strip_suffix('%') {
         if pct_str.is_empty() {
@@ -287,20 +324,12 @@ fn parse_goto_target(
         if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
             return Err("Percent must be 0-100%");
         }
-        let off = if max_len <= 1 {
+        let off = if aligned_len <= 1 {
             0
         } else {
             ((pct / 100.0) * max_idx as f64).round() as usize
         };
-        return Ok(GotoTarget::Offset(off.min(max_idx)));
-    }
-
-    if let Some(dec_str) = s.strip_prefix('=').or_else(|| s.strip_prefix('#')) {
-        if dec_str.is_empty() || !dec_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Invalid decimal");
-        }
-        let off: usize = dec_str.parse().map_err(|_| "Offset too large")?;
-        return Ok(GotoTarget::Offset(off.min(max_idx)));
+        return Ok(GotoTarget::AlignedPos(off.min(max_idx)));
     }
 
     if let Some(hunk_str) = s.strip_prefix('h').or_else(|| s.strip_prefix('H')) {
@@ -317,15 +346,27 @@ fn parse_goto_target(
         return Ok(GotoTarget::Hunk(num));
     }
 
-    let hex_str = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Invalid offset");
+    if let Some(rest) = s.strip_prefix('l').or_else(|| s.strip_prefix('L')) {
+        let rest = rest.strip_prefix(':').unwrap_or(rest);
+        if left_len == 0 {
+            return Err("Left file empty");
+        }
+        return Ok(GotoTarget::LeftOffset(parse_unsigned_offset(
+            rest, left_len,
+        )?));
     }
-    let off = usize::from_str_radix(hex_str, 16).map_err(|_| "Offset too large")?;
-    Ok(GotoTarget::Offset(off.min(max_idx)))
+
+    if let Some(rest) = s.strip_prefix('r').or_else(|| s.strip_prefix('R')) {
+        let rest = rest.strip_prefix(':').unwrap_or(rest);
+        if right_len == 0 {
+            return Err("Right file empty");
+        }
+        return Ok(GotoTarget::RightOffset(parse_unsigned_offset(
+            rest, right_len,
+        )?));
+    }
+
+    Ok(GotoTarget::Offset(parse_unsigned_offset(s, aligned_len)?))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,55 +430,95 @@ pub(super) struct SearchState {
     pub match_len: usize,
     pub invalid_hex: bool,
     pub matches: Vec<SearchMatch>,
+    /// Sorted `(left_file_offset, match_idx)` pairs for O(log M) left-pane highlighting.
+    left_index: Vec<(usize, usize)>,
+    /// Sorted `(right_file_offset, match_idx)` pairs for O(log M) right-pane highlighting.
+    right_index: Vec<(usize, usize)>,
 }
 
 impl SearchState {
     pub(super) fn query(&self) -> &str {
         self.input.as_str()
     }
-    pub(super) fn active_match_index(&self, cursor: usize) -> Option<usize> {
+
+    fn set_matches(&mut self, matches: Vec<SearchMatch>) {
+        self.left_index.clear();
+        self.right_index.clear();
+        for (idx, m) in matches.iter().enumerate() {
+            if let Some(lo) = m.left_offset {
+                self.left_index.push((lo, idx));
+            }
+            if let Some(ro) = m.right_offset {
+                self.right_index.push((ro, idx));
+            }
+        }
+        self.matches = matches;
+    }
+
+    fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.left_index.clear();
+        self.right_index.clear();
+    }
+
+    fn swap_sides(&mut self) {
+        self.scope = self.scope.swap();
+        for m in &mut self.matches {
+            *m = m.swap_sides();
+        }
+        std::mem::swap(&mut self.left_index, &mut self.right_index);
+    }
+
+    fn find_in_side_index(&self, file_off: usize, is_left: bool) -> Option<usize> {
+        let index = if is_left {
+            &self.left_index
+        } else {
+            &self.right_index
+        };
+        let pos = index.partition_point(|&(off, _)| off <= file_off);
+        let prev = pos.checked_sub(1)?;
+        let (start, match_idx) = index[prev];
+        (start.saturating_add(self.match_len) > file_off).then_some(match_idx)
+    }
+
+    pub(super) fn active_match_index(&self, cursor: usize, diff: &DiffReport) -> Option<usize> {
         if !self.active || self.match_len == 0 || self.matches.is_empty() {
             return None;
         }
         if let Ok(idx) = self.matches.binary_search_by_key(&cursor, |m| m.offset) {
             return Some(idx);
         }
-        let qlen = self.match_len;
-        let idx = self.matches.partition_point(|m| m.offset <= cursor);
-        if let Some(prev) = idx.checked_sub(1)
-            && self.matches[prev].offset.saturating_add(qlen) > cursor
+        let insp = diff.inspect(cursor);
+        if let Some(lo) = insp.left_offset
+            && let Some(idx) = self.find_in_side_index(lo, true)
         {
-            return Some(prev);
+            return Some(idx);
+        }
+        if let Some(ro) = insp.right_offset
+            && let Some(idx) = self.find_in_side_index(ro, false)
+        {
+            return Some(idx);
         }
         None
     }
 
     pub(super) fn match_highlight_at(
         &self,
-        offset: usize,
+        file_offset: Option<usize>,
         is_left: bool,
         active_idx: Option<usize>,
     ) -> MatchHighlight {
         if !self.active || self.match_len == 0 || self.matches.is_empty() {
             return MatchHighlight::None;
         }
-        let qlen = self.match_len;
-        let mut idx = self.matches.partition_point(|m| m.offset <= offset);
-        while idx > 0 {
-            idx -= 1;
-            let m = self.matches[idx];
-            if m.offset.saturating_add(qlen) <= offset {
-                break;
-            }
-            if m.side.matches_side(is_left) {
-                return if active_idx == Some(idx) {
-                    MatchHighlight::Active
-                } else {
-                    MatchHighlight::Other
-                };
-            }
+        let Some(off) = file_offset else {
+            return MatchHighlight::None;
+        };
+        match self.find_in_side_index(off, is_left) {
+            Some(idx) if active_idx == Some(idx) => MatchHighlight::Active,
+            Some(_) => MatchHighlight::Other,
+            None => MatchHighlight::None,
         }
-        MatchHighlight::None
     }
 
     fn next_match_offset(&self, cursor: usize) -> Option<usize> {
@@ -607,7 +688,7 @@ impl Viewer {
     fn row_geometry(&self) -> RowGeometry {
         RowGeometry::new(
             self.layout.stride,
-            self.diff.max_len(),
+            self.diff.aligned_len(),
             self.layout.total_rows,
             self.layout.body_rows,
         )
@@ -624,7 +705,7 @@ impl Viewer {
     fn restore_origin(&mut self, origin: ViewOrigin) {
         let geom = self.row_geometry();
         self.rows.set_diff_only(origin.diff_only, &self.diff, geom);
-        self.cursor = origin.cursor.min(self.diff.max_len().saturating_sub(1));
+        self.cursor = origin.cursor.min(self.diff.aligned_len().saturating_sub(1));
         self.cursor = self.rows.snap_cursor(self.cursor, geom);
         self.scroll_row = origin.scroll_row;
         self.clamp_scroll();
@@ -635,7 +716,7 @@ impl Viewer {
         self.search.input.clear();
         self.search.match_len = 0;
         self.search.invalid_hex = false;
-        self.search.matches.clear();
+        self.search.clear_matches();
     }
 
     /// Cleanly dismiss any open transient overlay, restoring saved cursor, scroll,
@@ -712,11 +793,38 @@ impl Viewer {
         self.diff.swap_sides();
         self.refresh_layout();
         if self.search.active {
-            self.search.scope = self.search.scope.swap();
-            for m in &mut self.search.matches {
-                m.side = m.side.swap();
-            }
+            self.search.swap_sides();
         }
+        true
+    }
+
+    fn toggle_align(&mut self) -> bool {
+        let insp = self.diff.inspect(self.cursor);
+        let next_mode = self.diff.mode().toggle();
+        self.diff.set_mode(next_mode);
+
+        let aligned_len = self.diff.aligned_len();
+        let mapped = insp
+            .left_offset
+            .and_then(|o| self.diff.aligned_pos_for_left(o))
+            .or_else(|| {
+                insp.right_offset
+                    .and_then(|o| self.diff.aligned_pos_for_right(o))
+            })
+            .unwrap_or_else(|| self.diff.first_hunk_start().unwrap_or(0));
+        self.cursor = mapped.min(aligned_len.saturating_sub(1));
+
+        self.rows.invalidate();
+        self.refresh_layout();
+        let geom = self.row_geometry();
+        self.rows.sync_layout(&self.diff, geom);
+
+        if self.search.active {
+            self.recompute_search_matches();
+        }
+
+        self.cursor = self.rows.snap_cursor(self.cursor, geom);
+        self.clamp_scroll();
         true
     }
 
@@ -830,6 +938,7 @@ impl Viewer {
             }
             Key::Char('/') | Key::Ctrl('f' | 'F') => InputOutcome::from_changed(self.open_search()),
             Key::Char(':') | Key::Ctrl('g' | 'G') => InputOutcome::from_changed(self.open_goto()),
+            Key::Char('a' | 'A') => InputOutcome::from_changed(self.toggle_align()),
             Key::Char('s' | 'S') => InputOutcome::from_changed(self.swap_sides()),
             Key::Char('e' | 'E') => InputOutcome::from_changed(self.toggle_endianness()),
             Key::Char('d' | 'D') => InputOutcome::from_changed(self.toggle_diff_only()),
@@ -943,7 +1052,7 @@ impl Viewer {
             _ => None,
         };
         let ctx = ChromeContext {
-            max_len: self.diff.max_len(),
+            max_len: self.diff.aligned_len(),
             search_bar: (!matches!(self.overlay, Overlay::Goto(_)) && self.search.active)
                 .then_some((self.search.scope, self.search.mode)),
         };
@@ -985,25 +1094,30 @@ impl Viewer {
         }
     }
 
-    /// Resolve a pane byte cell `(side, vis_row, byte_col)` to its file byte offset,
-    /// accounting for diff-only folding and per-side EOF boundaries.
+    /// Resolve a pane byte cell `(side, vis_row, byte_col)` to its active coordinate-space
+    /// position, accounting for diff-only folding, alignment gaps, and per-side EOF boundaries.
     fn resolve_pane_byte(&self, side: PaneSide, vis_row: usize, byte_col: usize) -> Option<usize> {
-        if self.layout.body_rows == 0 || self.diff.max_len() == 0 {
+        let aligned_len = self.diff.aligned_len();
+        if self.layout.body_rows == 0 || aligned_len == 0 {
             return None;
         }
-
-        let bytes_len = match side {
-            PaneSide::Left => self.diff.left.bytes.len(),
-            PaneSide::Right => self.diff.right.bytes.len(),
-        };
 
         let file_row = self
             .rows
             .file_row_at_display(self.scroll_row + vis_row, self.layout.total_rows)?;
-        let offset = file_row
+        let pos = file_row
             .checked_mul(self.layout.stride)?
             .checked_add(byte_col)?;
-        (offset < bytes_len).then_some(offset)
+        if pos >= aligned_len {
+            return None;
+        }
+
+        let insp = self.diff.inspect(pos);
+        let has_byte = match side {
+            PaneSide::Left => insp.left_offset.is_some(),
+            PaneSide::Right => insp.right_offset.is_some(),
+        };
+        (has_byte || insp.is_alignment_gap).then_some(pos)
     }
 
     /// Resolve a 0-based viewport cell `(col, row)` to its byte offset if it lies on
@@ -1027,15 +1141,18 @@ impl Viewer {
     }
 
     fn jump_cursor_to(&mut self, offset: usize) {
-        self.cursor = offset.min(self.diff.max_len().saturating_sub(1));
+        self.cursor = offset.min(self.diff.aligned_len().saturating_sub(1));
         let geom = self.row_geometry();
         self.rows.exit_diff_only_if_hidden(self.cursor, geom);
         self.clamp_scroll();
     }
 
     fn refresh_goto_preview(&mut self) {
-        let max_len = self.diff.max_len();
+        let aligned_len = self.diff.aligned_len();
+        let left_len = self.diff.left.bytes.len();
+        let right_len = self.diff.right.bytes.len();
         let hunk_count = self.diff.hunk_count();
+        let is_aligned = self.diff.mode().is_aligned();
         let Overlay::Goto(prompt) = &mut self.overlay else {
             return;
         };
@@ -1048,14 +1165,60 @@ impl Viewer {
             return;
         }
 
-        match parse_goto_target(prompt.input.as_str(), max_len, hunk_count) {
+        match parse_goto_target(
+            prompt.input.as_str(),
+            aligned_len,
+            left_len,
+            right_len,
+            hunk_count,
+        ) {
             Ok(GotoTarget::Offset(off)) => {
+                let target_pos = if is_aligned {
+                    self.diff
+                        .aligned_pos_for_left(off)
+                        .or_else(|| self.diff.aligned_pos_for_right(off))
+                        .unwrap_or_else(|| aligned_len.saturating_sub(1))
+                } else {
+                    off
+                };
                 prompt.preview = Some(GotoPreview {
                     offset: off,
                     hunk: None,
                 });
                 prompt.error = None;
-                self.jump_cursor_to(off);
+                self.jump_cursor_to(target_pos);
+            }
+            Ok(GotoTarget::LeftOffset(off)) => {
+                let target_pos = self
+                    .diff
+                    .aligned_pos_for_left(off)
+                    .unwrap_or_else(|| aligned_len.saturating_sub(1));
+                prompt.preview = Some(GotoPreview {
+                    offset: off,
+                    hunk: None,
+                });
+                prompt.error = None;
+                self.jump_cursor_to(target_pos);
+            }
+            Ok(GotoTarget::RightOffset(off)) => {
+                let target_pos = self
+                    .diff
+                    .aligned_pos_for_right(off)
+                    .unwrap_or_else(|| aligned_len.saturating_sub(1));
+                prompt.preview = Some(GotoPreview {
+                    offset: off,
+                    hunk: None,
+                });
+                prompt.error = None;
+                self.jump_cursor_to(target_pos);
+            }
+            Ok(GotoTarget::AlignedPos(pos)) => {
+                prompt.preview = Some(GotoPreview {
+                    offset: pos,
+                    hunk: None,
+                });
+                prompt.error = None;
+                self.jump_cursor_to(pos);
             }
             Ok(GotoTarget::Hunk(num)) => {
                 if let Some(off) = self.diff.hunk_start(num) {
@@ -1079,38 +1242,46 @@ impl Viewer {
         }
     }
 
-    fn refresh_search_matches(&mut self, origin: Option<ViewOrigin>) {
+    fn recompute_search_matches(&mut self) {
         if self.search.input.is_empty() {
-            self.search.matches.clear();
+            self.search.clear_matches();
             self.search.match_len = 0;
             self.search.invalid_hex = false;
+            return;
+        }
+
+        let query = self.search.input.as_str();
+        match self.search.mode {
+            SearchMode::String => {
+                self.search.invalid_hex = false;
+                self.search.match_len = query.len();
+                let matches = self.diff.find_string(query, self.search.scope);
+                self.search.set_matches(matches);
+            }
+            SearchMode::Hex => match parse_hex_pattern(query) {
+                Ok(pattern) => {
+                    self.search.invalid_hex = false;
+                    self.search.match_len = pattern.len();
+                    let matches = self.diff.find_hex_pattern(&pattern, self.search.scope);
+                    self.search.set_matches(matches);
+                }
+                Err(_) => {
+                    self.search.invalid_hex = true;
+                    self.search.match_len = 0;
+                    self.search.clear_matches();
+                }
+            },
+        }
+    }
+
+    fn refresh_search_matches(&mut self, origin: Option<ViewOrigin>) {
+        self.recompute_search_matches();
+        if self.search.input.is_empty() {
             if let Some(origin) = origin {
                 self.restore_origin(origin);
                 return;
             }
         } else {
-            let query = self.search.input.as_str();
-            match self.search.mode {
-                SearchMode::String => {
-                    self.search.invalid_hex = false;
-                    self.search.match_len = query.len();
-                    self.search.matches = self.diff.find_string(query, self.search.scope);
-                }
-                SearchMode::Hex => match parse_hex_pattern(query) {
-                    Ok(pattern) => {
-                        self.search.invalid_hex = false;
-                        self.search.match_len = pattern.len();
-                        self.search.matches =
-                            self.diff.find_hex_pattern(&pattern, self.search.scope);
-                    }
-                    Err(_) => {
-                        self.search.invalid_hex = true;
-                        self.search.match_len = 0;
-                        self.search.matches.clear();
-                    }
-                },
-            }
-
             let anchor = origin.map_or(self.cursor, |o| o.cursor);
             if let Some(off) = self.search.first_match_from(anchor) {
                 self.jump_cursor_to(off);
@@ -2104,61 +2275,64 @@ mod tests {
 
     #[test]
     fn goto_parse_supports_hex_decimal_percent_hunk_and_clamping() {
+        let parse = |s: &str, max_len: usize, hunks: usize| {
+            parse_goto_target(s, max_len, max_len, max_len, hunks)
+        };
+
         // Hex: bare and 0x/0X prefixed
-        assert_eq!(
-            parse_goto_target("1A0", 1024, 3),
-            Ok(GotoTarget::Offset(0x1A0))
-        );
-        assert_eq!(
-            parse_goto_target("0x1A0", 1024, 3),
-            Ok(GotoTarget::Offset(0x1A0))
-        );
-        assert_eq!(
-            parse_goto_target("0Xff", 1024, 3),
-            Ok(GotoTarget::Offset(0xFF))
-        );
-        assert_eq!(
-            parse_goto_target("  0040  ", 1024, 3),
-            Ok(GotoTarget::Offset(0x40))
-        );
-        assert_eq!(parse_goto_target("0", 1024, 3), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse("1A0", 1024, 3), Ok(GotoTarget::Offset(0x1A0)));
+        assert_eq!(parse("0x1A0", 1024, 3), Ok(GotoTarget::Offset(0x1A0)));
+        assert_eq!(parse("0Xff", 1024, 3), Ok(GotoTarget::Offset(0xFF)));
+        assert_eq!(parse("  0040  ", 1024, 3), Ok(GotoTarget::Offset(0x40)));
+        assert_eq!(parse("0", 1024, 3), Ok(GotoTarget::Offset(0)));
 
         // Decimal: = and # prefixes
+        assert_eq!(parse("=256", 1024, 3), Ok(GotoTarget::Offset(256)));
+        assert_eq!(parse("#256", 1024, 3), Ok(GotoTarget::Offset(256)));
+        assert_eq!(parse("=0", 1024, 3), Ok(GotoTarget::Offset(0)));
+
+        // Side-qualified left/right offsets
         assert_eq!(
-            parse_goto_target("=256", 1024, 3),
-            Ok(GotoTarget::Offset(256))
+            parse_goto_target("l0x40", 300, 100, 200, 3),
+            Ok(GotoTarget::LeftOffset(0x40))
         );
         assert_eq!(
-            parse_goto_target("#256", 1024, 3),
-            Ok(GotoTarget::Offset(256))
+            parse_goto_target("L:=150", 300, 100, 200, 3),
+            Ok(GotoTarget::LeftOffset(99))
         );
-        assert_eq!(parse_goto_target("=0", 1024, 3), Ok(GotoTarget::Offset(0)));
+        assert_eq!(
+            parse_goto_target("r0x80", 300, 100, 200, 3),
+            Ok(GotoTarget::RightOffset(0x80))
+        );
+        assert_eq!(
+            parse_goto_target("R:=150", 300, 100, 200, 3),
+            Ok(GotoTarget::RightOffset(150))
+        );
+        assert_eq!(
+            parse_goto_target("l0", 10, 0, 10, 1),
+            Err("Left file empty")
+        );
+        assert_eq!(
+            parse_goto_target("r0", 10, 10, 0, 1),
+            Err("Right file empty")
+        );
 
         // Percentage: 0%..=100% including fractional
-        assert_eq!(parse_goto_target("0%", 256, 3), Ok(GotoTarget::Offset(0)));
-        assert_eq!(
-            parse_goto_target("100%", 256, 3),
-            Ok(GotoTarget::Offset(255))
-        );
-        assert_eq!(parse_goto_target("50%", 101, 3), Ok(GotoTarget::Offset(50)));
-        assert_eq!(
-            parse_goto_target("25.5%", 201, 3),
-            Ok(GotoTarget::Offset(51))
-        );
+        assert_eq!(parse("0%", 256, 3), Ok(GotoTarget::AlignedPos(0)));
+        assert_eq!(parse("100%", 256, 3), Ok(GotoTarget::AlignedPos(255)));
+        assert_eq!(parse("50%", 101, 3), Ok(GotoTarget::AlignedPos(50)));
+        assert_eq!(parse("25.5%", 201, 3), Ok(GotoTarget::AlignedPos(51)));
 
         // Hunk number: 1-based h/H prefix
-        assert_eq!(parse_goto_target("h1", 1024, 3), Ok(GotoTarget::Hunk(1)));
-        assert_eq!(parse_goto_target("H3", 1024, 3), Ok(GotoTarget::Hunk(3)));
+        assert_eq!(parse("h1", 1024, 3), Ok(GotoTarget::Hunk(1)));
+        assert_eq!(parse("H3", 1024, 3), Ok(GotoTarget::Hunk(3)));
 
         // Clamping on small and empty files
-        assert_eq!(
-            parse_goto_target("0xFFFF", 16, 1),
-            Ok(GotoTarget::Offset(15))
-        );
-        assert_eq!(parse_goto_target("=9999", 1, 0), Ok(GotoTarget::Offset(0)));
-        assert_eq!(parse_goto_target("0x10", 0, 0), Ok(GotoTarget::Offset(0)));
-        assert_eq!(parse_goto_target("50%", 0, 0), Ok(GotoTarget::Offset(0)));
-        assert_eq!(parse_goto_target("100%", 1, 0), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse("0xFFFF", 16, 1), Ok(GotoTarget::Offset(15)));
+        assert_eq!(parse("=9999", 1, 0), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse("0x10", 0, 0), Ok(GotoTarget::Offset(0)));
+        assert_eq!(parse("50%", 0, 0), Ok(GotoTarget::AlignedPos(0)));
+        assert_eq!(parse("100%", 1, 0), Ok(GotoTarget::AlignedPos(0)));
 
         // Invalid inputs
         for bad in [
@@ -2176,6 +2350,9 @@ mod tests {
             "h0",
             "h4",
             "habc",
+            "l",
+            "r",
+            "l:",
             "xyz",
             "+10",
             "-1",
@@ -2183,11 +2360,11 @@ mod tests {
             "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
         ] {
             assert!(
-                parse_goto_target(bad, 1024, 3).is_err(),
+                parse(bad, 1024, 3).is_err(),
                 "expected invalid goto target for {bad:?}"
             );
         }
-        assert_eq!(parse_goto_target("h1", 1024, 0), Err("No hunks"));
+        assert_eq!(parse("h1", 1024, 0), Err("No hunks"));
     }
 
     #[test]
@@ -3567,5 +3744,98 @@ mod tests {
             InputOutcome::Unchanged
         );
         assert!(strip_ansi(&viewer.render_frame()).contains("<no differences (d for full)>"));
+    }
+
+    #[test]
+    fn live_align_toggle_preserves_cursor_invalidates_diff_only_and_renders_gaps_and_shifts() {
+        let mut orig = Vec::new();
+        for i in 0..160u8 {
+            orig.push(i.wrapping_mul(29).wrapping_add(5));
+        }
+        orig[96..102].copy_from_slice(b"NEEDLE");
+
+        // Insert 20 bytes at offset 16 (spans an entire 16-byte gap row in Left!)
+        let mut shifted = Vec::new();
+        shifted.extend_from_slice(&orig[..16]);
+        shifted.extend_from_slice(&[0xEE; 20]);
+        shifted.extend_from_slice(&orig[16..]);
+
+        let report = DiffReport::compute(
+            FileData::from_bytes("orig.bin", orig.clone()),
+            FileData::from_bytes("shifted.bin", shifted.clone()),
+        );
+        let mut viewer = Viewer::new(report, 150, 32);
+
+        // Start in strict offset mode; move cursor to left offset 96 ("NEEDLE").
+        assert!(!viewer.diff().mode().is_aligned());
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "0x60");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 96);
+
+        // Enable diff-only mode before toggling alignment to verify cache invalidation.
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert!(viewer.is_diff_only());
+
+        // Start a search for "NEEDLE" across both files before toggling alignment.
+        assert_eq!(viewer.handle_key(Key::Char('/')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "NEEDLE");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        // In offset mode, left=96 and right=116 are separate matches.
+        assert_eq!(viewer.search().matches.len(), 2);
+
+        // Press 'a' to toggle into Aligned mode!
+        assert_eq!(viewer.handle_key(Key::Char('a')), InputOutcome::Redraw);
+        assert!(viewer.diff().mode().is_aligned());
+        // Search matches merge into 1 Both match at aligned pos 116!
+        assert_eq!(viewer.search().matches.len(), 1);
+        assert_eq!(viewer.search().matches[0].offset, 116);
+
+        let aligned_frame = strip_ansi(&viewer.render_frame());
+        assert!(aligned_frame.contains("[ALIGN]"));
+        assert!(aligned_frame.contains("ADD:1"));
+        assert!(aligned_frame.contains("MOD:0"));
+
+        // Exit diff-only mode, jump to shifted "NEEDLE" via goto `l0x60` and inspect shift (+20).
+        assert_eq!(viewer.handle_key(Key::Char('d')), InputOutcome::Redraw);
+        assert_eq!(viewer.handle_key(Key::Char(':')), InputOutcome::Redraw);
+        type_chars(&mut viewer, "l0x60");
+        assert_eq!(viewer.handle_key(Key::Enter), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 116);
+
+        let shifted_frame = strip_ansi(&viewer.render_frame());
+        assert!(shifted_frame.contains("L@0x0060 R@0x0074 (+20)"));
+
+        // Jump to hunk #1 (the 20-byte interior insertion at aligned pos 16..36):
+        // Row 1 (pos 16..32) is an ALL-GAP row in the left pane -> renders `····` address & `··` cells!
+        assert_eq!(viewer.handle_key(Key::Tab), InputOutcome::Redraw);
+        assert_eq!(viewer.cursor(), 16);
+        let gap_frame = strip_ansi(&viewer.render_frame());
+        assert!(gap_frame.contains("L:-- R@0x0010"));
+        assert!(gap_frame.contains("INS+ADD"));
+        assert!(gap_frame.contains("····"));
+        assert!(gap_frame.contains("··"));
+
+        // Clicking an interior gap cell in the left pane moves the cursor to that aligned slot.
+        let left_pane = viewer.layout().left_pane;
+        let gap_vis_row = 1 - viewer.scroll_row();
+        let click_x = left_pane.hex_byte_x(3);
+        let click_y = viewer.layout().data_row_y(gap_vis_row);
+        assert_eq!(
+            click_at(&mut viewer, click_x, click_y),
+            InputOutcome::Redraw
+        );
+        assert_eq!(viewer.cursor(), 19);
+
+        // Press 's' to swap sides in aligned mode -> gap becomes GAP-DEL on right.
+        assert_eq!(viewer.handle_key(Key::Char('s')), InputOutcome::Redraw);
+        let swapped_frame = strip_ansi(&viewer.render_frame());
+        assert!(swapped_frame.contains("DEL:1"));
+        assert!(swapped_frame.contains("GAP-DEL"));
+
+        // Press 'a' again to return to Offset mode cleanly.
+        assert_eq!(viewer.handle_key(Key::Char('a')), InputOutcome::Redraw);
+        assert!(!viewer.diff().mode().is_aligned());
+        assert!(!strip_ansi(&viewer.render_frame()).contains("[ALIGN]"));
     }
 }

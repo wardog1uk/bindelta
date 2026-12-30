@@ -4,6 +4,14 @@ A console-based binary file diff viewer that compares two files side by side in 
 
 ## Language
 
+**Alignment**:
+A run-length mapping of unified viewing slots onto left and right file byte offsets, pairing matching or modified runs and marking inserted or deleted gaps so shifted blocks resynchronize.
+_Avoid_: shift table, edit map
+
+**Diff Mode**:
+The comparison strategy used to construct a **Diff Report**: strict offset-to-offset (`Offset`) or sequence-aligned (`Aligned`).
+_Avoid_: comparison mode, align flag
+
 **Diff Report**:
 The computed byte-level comparison of two binary files, holding file metadata, summary statistics, and grouped **Hunk**s.
 _Avoid_: diff result, comparison model

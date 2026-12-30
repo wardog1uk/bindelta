@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
 use crate::diff::{
-    ByteRelation, Endianness, HunkKind, OffsetInspection, SearchScope, is_printable_ascii,
+    AlignedSlot, ByteRelation, Endianness, HunkKind, OffsetInspection, SearchScope,
+    is_printable_ascii,
 };
 
 use super::canvas::{
@@ -245,23 +246,22 @@ fn paint_summary_card(
     let delta_str = format_size_delta(diff.size_delta);
     let hunks_label = format!("HUNKS ({hunk_count})");
 
-    let title_left_normal = [
-        Span::bold("SIMILARITY", FG_SKY),
-        Span::new(" & ", FG_MUTED),
-        Span::bold(&hunks_label, FG_VIOLET),
-    ];
-    let title_left_diff = [
-        Span::bold("SIMILARITY", FG_SKY),
-        Span::new(" & ", FG_MUTED),
-        Span::bold(&hunks_label, FG_VIOLET),
-        Span::new(" ", FG_PRIMARY),
-        Span::bold("[DIFF ONLY]", FG_MOD).with_bg(BG_ELEVATED),
-    ];
-    let title_left: &[Span<'_>] = if viewer.is_diff_only() {
-        &title_left_diff
-    } else {
-        &title_left_normal
-    };
+    let mut title_left_buf = [Span::new("", FG_PRIMARY); 7];
+    let mut title_left_len = 3;
+    title_left_buf[0] = Span::bold("SIMILARITY", FG_SKY);
+    title_left_buf[1] = Span::new(" & ", FG_MUTED);
+    title_left_buf[2] = Span::bold(&hunks_label, FG_VIOLET);
+    if diff.mode().is_aligned() {
+        title_left_buf[title_left_len] = Span::new(" ", FG_PRIMARY);
+        title_left_buf[title_left_len + 1] = Span::bold("[ALIGN]", FG_RIGHT).with_bg(BG_ELEVATED);
+        title_left_len += 2;
+    }
+    if viewer.is_diff_only() {
+        title_left_buf[title_left_len] = Span::new(" ", FG_PRIMARY);
+        title_left_buf[title_left_len + 1] = Span::bold("[DIFF ONLY]", FG_MOD).with_bg(BG_ELEVATED);
+        title_left_len += 2;
+    }
+    let title_left = &title_left_buf[..title_left_len];
 
     let hunk_badge;
     let title_right_ident;
@@ -330,7 +330,7 @@ fn paint_summary_card(
     canvas.put_spans(inner.x, y, inner.right(), &left_spans, BG_SURFACE);
 
     if !bar.minimap.is_empty() {
-        let max_len = diff.max_len();
+        let max_len = diff.aligned_len();
         let buckets = diff.diff_minimap(bar.minimap.w);
         let cursor_bucket = bar.minimap_cursor_bucket(viewer.cursor(), max_len);
         let identical_style = Style::new(FG_RIGHT, BG_SURFACE);
@@ -387,21 +387,16 @@ fn paint_hex_row(
     y: usize,
     viewer: &Viewer,
     layout: &Layout,
-    base: usize,
+    slots: &[AlignedSlot],
+    row_addr: Option<usize>,
     is_left: bool,
     row_diff: bool,
     cursor_in_row: bool,
     active_match_idx: Option<usize>,
 ) {
     let inner = pane.inner;
-    let diff = viewer.diff();
     let cursor = viewer.cursor();
     let search = viewer.search();
-    let bytes = if is_left {
-        &diff.left.bytes
-    } else {
-        &diff.right.bytes
-    };
 
     let row_bg = if cursor_in_row {
         BG_ELEVATED
@@ -424,26 +419,43 @@ fn paint_hex_row(
     };
 
     let limit = inner.right();
-    canvas.put_hex_u32(
-        pane.offset_x,
-        y,
-        limit,
-        base,
-        layout.offset_digits,
-        off_style,
-    );
+    if let Some(addr) = row_addr {
+        canvas.put_hex_u32(
+            pane.offset_x,
+            y,
+            limit,
+            addr,
+            layout.offset_digits,
+            off_style,
+        );
+    } else {
+        let gap_addr_style = if cursor_in_row {
+            Style::new(FG_MUTED, row_bg)
+        } else {
+            Style::new(FG_DIM, row_bg)
+        };
+        for d in 0..layout.offset_digits {
+            let x = pane.offset_x + d;
+            if x >= limit {
+                break;
+            }
+            canvas.set(x, y, '·', gap_addr_style);
+        }
+    }
 
-    for i in 0..pane.stride {
+    for (i, &slot) in slots.iter().enumerate() {
         let x = pane.hex_byte_x(i);
         if x >= limit {
             break;
         }
-        let off = base + i;
-        let rel = diff.relation_at(off);
-        let is_cur = off == cursor;
-        let byte = bytes.get(off).copied();
-        let match_hl = search.match_highlight_at(off, is_left, active_match_idx);
-        let style = hex_byte_style(byte, rel, is_cur, is_left, match_hl, row_bg);
+        let is_cur = slot.pos == cursor;
+        let (byte, file_off) = if is_left {
+            (slot.left, slot.left_offset)
+        } else {
+            (slot.right, slot.right_offset)
+        };
+        let match_hl = search.match_highlight_at(file_off, is_left, active_match_idx);
+        let style = hex_byte_style(byte, slot.relation, is_cur, is_left, match_hl, row_bg);
         match byte {
             Some(b) => {
                 canvas.put_hex_byte(x, y, limit, b, style);
@@ -452,6 +464,12 @@ fn paint_hex_row(
                 canvas.set(x, y, '-', style);
                 if x + 1 < limit {
                     canvas.set(x + 1, y, '-', style);
+                }
+            }
+            None if slot.is_gap => {
+                canvas.set(x, y, '·', style);
+                if x + 1 < limit {
+                    canvas.set(x + 1, y, '·', style);
                 }
             }
             None => {
@@ -463,17 +481,23 @@ fn paint_hex_row(
         }
     }
 
-    for i in 0..pane.stride {
+    for (i, &slot) in slots.iter().enumerate() {
         let x = pane.ascii_byte_x(i);
         if x >= limit {
             break;
         }
-        let off = base + i;
-        let rel = diff.relation_at(off);
-        let is_cur = off == cursor;
-        let byte = bytes.get(off).copied();
-        let match_hl = search.match_highlight_at(off, is_left, active_match_idx);
-        let (ch, style) = ascii_byte_style(byte, rel, is_cur, is_left, match_hl, row_bg);
+        let is_cur = slot.pos == cursor;
+        let (byte, file_off) = if is_left {
+            (slot.left, slot.left_offset)
+        } else {
+            (slot.right, slot.right_offset)
+        };
+        let match_hl = search.match_highlight_at(file_off, is_left, active_match_idx);
+        let (ch, style) = if byte.is_none() && !is_cur && slot.is_gap {
+            ('·', Style::new(FG_DIM, row_bg))
+        } else {
+            ascii_byte_style(byte, slot.relation, is_cur, is_left, match_hl, row_bg)
+        };
         canvas.set(x, y, ch, style);
     }
 }
@@ -482,7 +506,7 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
     let diff = viewer.diff();
     let cursor = viewer.cursor();
     let scroll_row = viewer.scroll_row();
-    let max_len = diff.max_len();
+    let max_len = diff.aligned_len();
 
     let left_pane = layout.left_pane;
     let right_pane = layout.right_pane;
@@ -563,7 +587,16 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
 
     let dim_surface = Style::new(FG_DIM, BG_SURFACE);
     let dim_gutter = Style::new(FG_DIM, BG_CANVAS);
-    let active_match_idx = viewer.search().active_match_index(cursor);
+    let active_match_idx = viewer.search().active_match_index(cursor, diff);
+    let mut slot_buf = [AlignedSlot {
+        pos: 0,
+        left_offset: None,
+        right_offset: None,
+        left: None,
+        right: None,
+        relation: ByteRelation::Equal,
+        is_gap: false,
+    }; 16];
 
     let paint_placeholder_row = |canvas: &mut Canvas, y: usize, label: &str| {
         if !left_inner.is_empty() {
@@ -641,18 +674,25 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
         };
 
         let base = file_row_idx * layout.stride;
-        let row_diff = diff.row_has_diff(base, layout.stride);
+        let slot_count = diff.fill_row_slots(base, &mut slot_buf[..layout.stride]);
+        let row_slots = &slot_buf[..slot_count];
+        let row_diff = row_slots.iter().any(|s| s.relation != ByteRelation::Equal);
         let cursor_in_row = cursor >= base && cursor < base + layout.stride;
 
         if !left_inner.is_empty() {
-            if base < diff.left.bytes.len() {
+            let left_addr = row_slots.iter().find_map(|s| s.left_offset);
+            let left_has_gap = row_slots
+                .iter()
+                .any(|s| s.left_offset.is_none() && s.is_gap);
+            if left_addr.is_some() || left_has_gap {
                 paint_hex_row(
                     canvas,
                     left_pane,
                     y,
                     viewer,
                     layout,
-                    base,
+                    row_slots,
+                    left_addr,
                     true,
                     row_diff,
                     cursor_in_row,
@@ -675,14 +715,19 @@ fn paint_dual_panes(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
         }
 
         if !right_inner.is_empty() {
-            if base < diff.right.bytes.len() {
+            let right_addr = row_slots.iter().find_map(|s| s.right_offset);
+            let right_has_gap = row_slots
+                .iter()
+                .any(|s| s.right_offset.is_none() && s.is_gap);
+            if right_addr.is_some() || right_has_gap {
                 paint_hex_row(
                     canvas,
                     right_pane,
                     y,
                     viewer,
                     layout,
-                    base,
+                    row_slots,
+                    right_addr,
                     false,
                     row_diff,
                     cursor_in_row,
@@ -726,7 +771,7 @@ fn paint_inspector_card(
     insp: &OffsetInspection,
 ) {
     let diff = viewer.diff();
-    let max_len = diff.max_len();
+    let max_len = diff.aligned_len();
     let hunk_count = diff.hunk_count();
     let endian = viewer.endianness();
     let endian_suffix = endian_suffix(endian);
@@ -752,8 +797,20 @@ fn paint_inspector_card(
             "XOR 0x{x:02X} ({bits} bit{})",
             if bits == 1 { "" } else { "s" }
         ),
-        (_, _, ByteRelation::Added) => "EOF+ADD".to_string(),
-        (_, _, ByteRelation::Deleted) => "EOF-DEL".to_string(),
+        (_, _, ByteRelation::Added) => {
+            if insp.is_alignment_gap {
+                "INS+ADD".to_string()
+            } else {
+                "EOF+ADD".to_string()
+            }
+        }
+        (_, _, ByteRelation::Deleted) => {
+            if insp.is_alignment_gap {
+                "GAP-DEL".to_string()
+            } else {
+                "EOF-DEL".to_string()
+            }
+        }
         _ => "-".to_string(),
     };
     let u16_info = match insp.u16(endian) {
@@ -816,9 +873,37 @@ fn paint_inspector_card(
 
     let off = insp.offset;
     let mut off_buf = [0u8; 8];
-    let off_hex = format_offset_buf(off, layout.offset_digits, &mut off_buf);
-    let off_label = format!("@0x{off_hex}");
-    let dec_label = format!(" ({off})");
+    let mut off_buf2 = [0u8; 8];
+    let (off_label, dec_label) =
+        if !diff.mode().is_aligned() || insp.left_offset == insp.right_offset {
+            let off_hex = format_offset_buf(off, layout.offset_digits, &mut off_buf);
+            (format!("@0x{off_hex}"), format!(" ({off})"))
+        } else {
+            match (insp.left_offset, insp.right_offset) {
+                (Some(l), Some(r)) => {
+                    let l_hex = format_offset_buf(l, layout.offset_digits, &mut off_buf);
+                    let r_hex = format_offset_buf(r, layout.offset_digits, &mut off_buf2);
+                    let delta = insp.shift().unwrap_or(0);
+                    if inspector.show_u32 {
+                        (format!("L@0x{l_hex} R@0x{r_hex}"), format!(" ({delta:+})"))
+                    } else {
+                        (format!("@0x{l_hex}/0x{r_hex}"), String::new())
+                    }
+                }
+                (None, Some(r)) => {
+                    let r_hex = format_offset_buf(r, layout.offset_digits, &mut off_buf);
+                    (format!("L:-- R@0x{r_hex}"), format!(" ({r})"))
+                }
+                (Some(l), None) => {
+                    let l_hex = format_offset_buf(l, layout.offset_digits, &mut off_buf);
+                    (format!("L@0x{l_hex} R:--"), format!(" ({l})"))
+                }
+                (None, None) => {
+                    let off_hex = format_offset_buf(off, layout.offset_digits, &mut off_buf);
+                    (format!("@0x{off_hex}"), format!(" ({off})"))
+                }
+            }
+        };
     let left_label = format!("L:{l_txt}");
     let right_label = format!("R:{r_txt}");
     let int_label = if inspector.show_u32 {
@@ -944,7 +1029,7 @@ fn format_match_counter(viewer: &Viewer) -> (String, Color, bool) {
         return ("No match".to_string(), FG_LEFT, true);
     }
     let total = search.matches.len();
-    if let Some(idx) = search.active_match_index(viewer.cursor()) {
+    if let Some(idx) = search.active_match_index(viewer.cursor(), viewer.diff()) {
         let text = if search.scope == SearchScope::Both {
             format!("{}/{} ({})", idx + 1, total, search.matches[idx].side.tag())
         } else {
@@ -1241,7 +1326,7 @@ fn paint_status_bar(canvas: &mut Canvas, viewer: &Viewer, layout: &Layout) {
 
     let badge = Span::bold(" ◆ bindelta ", FG_WHITE).with_bg(BG_BRAND_PILL);
     let wide_hint = Span::new(
-        "  ↑/↓ row · ←/→ byte · / find · : goto · s swap · e LE/BE · d diff · n/p hunk · ? help · q quit",
+        "  ↑/↓ row · ←/→ byte · / find · : goto · a align · s swap · e LE/BE · d diff · n/p hunk · ? help · q quit",
         FG_MUTED,
     );
     let full_hint = Span::new(

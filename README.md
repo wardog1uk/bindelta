@@ -13,6 +13,7 @@
 ## Features
 
 - **Side-by-Side Hex & ASCII Diff** — Synchronized dual panes with color-coded modifications, additions, and deletions, one-key file swapping (`s`), diff-only folded view (`d`), plus a central diff gutter (`≠` for changed rows, `▶` for the active row).
+- **Byte Alignment & Shift Handling** — Opt-in sequence alignment (`-a`/`--align` or live `a` toggle) powered by a zero-dependency hybrid engine (prefix/suffix trim, winnowing-minimizer anchor chaining, and bounded linear-space Myers with affine-gap cleanup) that realigns shifted blocks on insertions/deletions with split pane offsets, `··` gap markers, interior `ADD`/`DEL` hunks, and live shift deltas in the inspector.
 - **Interactive Spatial Diff Minimap & Hunk Classification** — Color-coded spatial change map across the entire file (`MOD`, `STR`, `ADD`, `DEL`) with a live cursor indicator and click-to-jump scrubbing, plus one-key jumping between grouped hunks.
 - **Live String & Wildcard Hex Search** — Press `/` or `Ctrl+F` to incrementally search UTF-8 strings (`[STR]`) or hex byte patterns with `??` wildcards (`[HEX]` via `Ctrl+X`, e.g., `DE AD ?? EF`) across both files or a single file (`LEFT` / `RIGHT`), with highlighted matches and wrap-around jumping.
 - **Go-to-Offset & Help Overlay** — Press `:` or `Ctrl+G` to live-jump by hex (`0x1A0`), decimal (`=416`), percentage (`50%`), or hunk number (`h3`), and press `?` anytime for an in-app keybindings & color legend modal.
@@ -82,10 +83,11 @@ When run in an interactive terminal, `bindelta` opens its full-screen viewer and
 
 ### Options
 
-| Flag              | Description                             |
-| :---------------- | :-------------------------------------- |
-| `-h`, `--help`    | Print usage information and keybindings |
-| `-V`, `--version` | Print the installed version             |
+| Flag              | Description                                                   |
+| :---------------- | :------------------------------------------------------------ |
+| `-a`, `--align`   | Align shifted byte blocks (prevents cascading diffs on shift) |
+| `-h`, `--help`    | Print usage information and keybindings                       |
+| `-V`, `--version` | Print the installed version                                   |
 
 ---
 
@@ -100,7 +102,8 @@ When run in an interactive terminal, `bindelta` opens its full-screen viewer and
 | Scroll up / down one page         | <kbd>PgUp</kbd> / <kbd>PgDn</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd> |
 | Jump to start / end of file       | <kbd>g</kbd> / <kbd>Home</kbd> and <kbd>G</kbd> / <kbd>End</kbd>                                 |
 | Jump to next / previous diff hunk | <kbd>n</kbd> / <kbd>Tab</kbd> and <kbd>p</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd>                 |
-| Go to offset / percent / hunk     | <kbd>:</kbd> or <kbd>Ctrl</kbd>+<kbd>G</kbd> (`0x1A0`, `=416`, `50%`, `h3`, <kbd>Esc</kbd> cancels) |
+| Go to offset / percent / hunk     | <kbd>:</kbd> or <kbd>Ctrl</kbd>+<kbd>G</kbd> (`0x1A0`, `=416`, `l0x1A0`, `r=416`, `50%`, `h3`, <kbd>Esc</kbd> cancels) |
+| Toggle byte alignment (shifts)    | <kbd>a</kbd>                                                                                     |
 | Swap left and right files         | <kbd>s</kbd> or click <kbd>⇄</kbd> between the pane headers                                      |
 | Toggle inspector endianness       | <kbd>e</kbd> or click <kbd>[LE]</kbd>/<kbd>[BE]</kbd> in the inspector header                    |
 | Toggle diff-only folded view      | <kbd>d</kbd>                                                                                     |

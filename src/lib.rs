@@ -1,3 +1,4 @@
+mod align;
 mod cli;
 mod diff;
 mod term;
@@ -9,7 +10,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cli::Command;
-use crate::diff::{DiffReport, FileData};
+use crate::diff::{DiffMode, DiffReport, FileData};
 use crate::viewer::Viewer;
 
 /// Run the `bindelta` CLI using process arguments, standard streams, and host TTY detection.
@@ -68,13 +69,20 @@ where
                 ExitCode::FAILURE
             }
         },
-        Ok(Command::Diff { left, right }) => match execute_diff(&left, &right, mode, stdout) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                let _ = writeln!(stderr, "error: {err}");
-                ExitCode::FAILURE
+        Ok(Command::Diff { left, right, align }) => {
+            let diff_mode = if align {
+                DiffMode::Aligned
+            } else {
+                DiffMode::Offset
+            };
+            match execute_diff(&left, &right, diff_mode, mode, stdout) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(err) => {
             let _ = writeln!(stderr, "{err}");
             ExitCode::FAILURE
@@ -85,10 +93,11 @@ where
 fn execute_diff(
     left: &Path,
     right: &Path,
+    diff_mode: DiffMode,
     mode: OutputMode<'_>,
     stdout: &mut impl Write,
 ) -> Result<(), String> {
-    let report = load_report(left, right)?;
+    let report = load_report(left, right, diff_mode)?;
     match mode {
         OutputMode::Interactive(run_session) => {
             let mut viewer = Viewer::new(report, 0, 0);
@@ -102,12 +111,12 @@ fn execute_diff(
     }
 }
 
-fn load_report(left: &Path, right: &Path) -> Result<DiffReport, String> {
+fn load_report(left: &Path, right: &Path, mode: DiffMode) -> Result<DiffReport, String> {
     let left_data = FileData::from_path(left)
         .map_err(|e| format!("failed to read '{}': {e}", left.display()))?;
     let right_data = FileData::from_path(right)
         .map_err(|e| format!("failed to read '{}': {e}", right.display()))?;
-    Ok(DiffReport::compute(left_data, right_data))
+    Ok(DiffReport::compute_with_mode(left_data, right_data, mode))
 }
 
 #[cfg(test)]
@@ -368,6 +377,46 @@ mod tests {
         assert!(stdout.contains("SIMILARITY"));
         assert!(stdout.contains("CURSOR INSPECTOR"));
         assert!(stdout.contains("@0x0002"));
+    }
+
+    #[test]
+    fn align_flag_enables_sequence_alignment_in_static_mode() {
+        let mut orig = Vec::new();
+        for i in 0..128u8 {
+            orig.push(i.wrapping_mul(17).wrapping_add(3));
+        }
+        let mut shifted = Vec::new();
+        shifted.extend_from_slice(&orig[..8]);
+        shifted.extend_from_slice(b"ABCD");
+        shifted.extend_from_slice(&orig[8..]);
+
+        let left = TempFile::new("align_left", &orig);
+        let right = TempFile::new("align_right", &shifted);
+
+        for flag in ["-a", "--align"] {
+            let (code, stdout, stderr) = run_static(
+                [
+                    OsString::from("bindelta"),
+                    OsString::from(flag),
+                    left.path.as_os_str().to_os_string(),
+                    right.path.as_os_str().to_os_string(),
+                ],
+                (140, 28),
+            );
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(stderr.is_empty());
+            let plain = viewer::test_ansi::strip_ansi(&stdout);
+            assert!(
+                plain.contains("[ALIGN]"),
+                "missing [ALIGN] badge for {flag}"
+            );
+            assert!(plain.contains("ADD:1"), "expected ADD:1 for {flag}");
+            assert!(plain.contains("MOD:0"), "expected MOD:0 for {flag}");
+            assert!(
+                plain.contains("INS+ADD"),
+                "expected INS+ADD inspector for {flag}"
+            );
+        }
     }
 
     #[test]

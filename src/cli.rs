@@ -48,11 +48,13 @@ Arguments:
   <RIGHT>  Path to the second (right) binary file
 
 Options:
+  -a, --align    Align shifted byte blocks (prevents cascading diffs)
   -h, --help     Print help
   -V, --version  Print version
 
 Examples:
   {program} original.bin modified.bin
+  {program} -a original.bin modified.bin
   {program} -- -left.bin -right.bin
 
 Keybindings:
@@ -67,7 +69,11 @@ Keybindings:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     /// Compare two binary files.
-    Diff { left: PathBuf, right: PathBuf },
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        align: bool,
+    },
     /// Print usage information using the invoked program name.
     Help { program: String },
     /// Print package version.
@@ -117,6 +123,7 @@ where
     let program = program_name_from_arg0(raw_args.next());
 
     let mut positional: Vec<PathBuf> = Vec::with_capacity(2);
+    let mut align = false;
     let mut end_of_options = false;
     let mut saw_any_arg = false;
 
@@ -126,6 +133,10 @@ where
             match s {
                 "--" => {
                     end_of_options = true;
+                    continue;
+                }
+                "-a" | "--align" => {
+                    align = true;
                     continue;
                 }
                 "-h" | "--help" => return Ok(Command::Help { program }),
@@ -148,7 +159,7 @@ where
 
     let mut iter = positional.into_iter();
     match (iter.next(), iter.next(), iter.next()) {
-        (Some(left), Some(right), None) => Ok(Command::Diff { left, right }),
+        (Some(left), Some(right), None) => Ok(Command::Diff { left, right, align }),
         (None, _, _) => Err(CliError::InvalidArguments {
             program,
             message: "expected two file paths: <LEFT> and <RIGHT>".to_string(),

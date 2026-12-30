@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Byte Alignment & Shift Handling** (`-a`/`--align` CLI flag and live `a` toggle in the interactive viewer) to prevent cascading false diffs when bytes are inserted or deleted:
+  - Zero-dependency hybrid sequence alignment engine combining `u64` prefix/suffix trimming, winnowing-minimizer seed-and-extend with $O(A \log A)$ collinear chaining for multi-MiB binaries, and bounded linear-space Myers diff with affine-gap micro-match suppression and substitution pairing for local gaps.
+  - Full TUI integration with `[ALIGN]` summary badge, per-pane real file offsets (`····` on all-gap rows), distinct `··` / `·` interior gap markers, interior `ADD`/`DEL` hunks, shift-aware Cursor Inspector (`L@0x... R@0x... (+N)`, `INS+ADD`, `GAP-DEL`), aligned search match merging across shifted regions, side-qualified go-to-offset (`l`/`r` prefixes), and logical cursor preservation across live mode toggles.
+
 ### Removed
 
 - Removed the Windows PowerShell installer and its installation instructions from `README.md` (Windows users can install from the prebuilt `.zip` release archive).

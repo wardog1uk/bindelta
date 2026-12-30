@@ -641,7 +641,7 @@ impl Layout {
     /// Compute all responsive layout metrics, section rectangles, chrome targets, and
     /// breakpoints for `diff` at `width` x `height`.
     pub(super) fn compute(diff: &DiffReport, width: usize, height: usize) -> Self {
-        let max_len = diff.max_len();
+        let max_len = diff.aligned_len();
         let offset_digits = offset_digits(max_len);
         let (_, tight_16_total) = pane_widths(offset_digits, 16);
         let stride = if width >= tight_16_total { 16 } else { 8 };

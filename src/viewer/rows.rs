@@ -79,6 +79,14 @@ impl RowProjection {
         }
     }
 
+    /// Clear cached diff-only projection rows (for example after switching diff mode).
+    pub fn invalidate(&mut self) {
+        self.cached_stride = None;
+        self.display_rows.clear();
+        self.data_rows.clear();
+        self.data_display_indices.clear();
+    }
+
     /// Populate the diff-only projection cache for `geom.stride` if not already cached.
     ///
     /// Returns `true` when the cache was rebuilt and `false` on a cache hit.
